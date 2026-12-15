@@ -1,13 +1,13 @@
 # ToolSchema 校验缓存
 
-![version](https://img.shields.io/badge/version-v1.0.5-blue)
+![version](https://img.shields.io/badge/version-v1.0.6-blue)
 ![AstrBot](https://img.shields.io/badge/AstrBot-4.x-orange)
 ![Python](https://img.shields.io/badge/Python-3.8%2B-green)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)
 
 > **仓库地址**：`https://github.com/fangkuaixiong/astrbot_plugin_schema_cache`
 
-本插件用于消除低配（中配 高配）机器人反复校验 META_SCHEMA 的 CPU 尖峰，加速您的机器人回复消息的速度，如果有问题，请到github上反馈。1.0.5是最终版本。要是astrbot的版本更新导致插件失效的问题，本人会尽量及时更新！
+让机器人回复更快、不再卡顿！配置不高的设备效果最明显（高配设备变化可能不大）。这是最终版本；如果以后 AstrBot 更新导致插件失效，我会尽快跟进修复。有问题欢迎到 GitHub 反馈。
 
 ---
 
@@ -17,7 +17,7 @@
 - **零侵入**：不修改 AstrBot 核心文件，官方原版文件保持不变，卸载无需回滚
 - **可开关**：在插件管理里随时启用/关闭，关闭后行为与官方完全一致
 - **自动还原**：`terminate()` 时把 `jsonschema.validate` 原样还原，不残留补丁
-- **内存友好**：FIFO 缓存上限默认 2048 条，单条只存一个哈希，占用可忽略
+- **内存友好**：LRU 缓存上限默认 2048 条，单条只存一个哈希，占用可忽略
 
 ## 背景：它解决什么问题
 
@@ -62,7 +62,8 @@ pydantic 内部最终调用的是模块级的 `jsonschema.validate()`。插件�
 
 ```python
 def _fast_validate(instance, schema, *args, **kwargs):
-    key = (id(schema), sha1(json.dumps(instance, sort_keys=True)))
+    if schema is META_SCHEMA and not args and not kwargs:
+        key = sha1(json.dumps(instance, sort_keys=True))
     if key in cache:
         return None          # 已通过，直接返回
     result = original(instance, schema, *args, **kwargs)
@@ -73,9 +74,9 @@ def _fast_validate(instance, schema, *args, **kwargs):
 ### 缓存设计
 
 - **键 = schema 对象身份 + 参数内容 sha1**。工具参数一改，哈希就变，自然产生新键重新校验，不会误用旧结果。
-- 缓存里持有 schema 的**强引用**，避免对象被回收后 `id` 被复用导致误命中。
+- 只在校验对象是官方 `META_SCHEMA`（模块级单例）且无额外参数时走缓存，其余调用一律透传，绝不影响别的插件。
 - 只缓存**校验通过**的结果；校验失败照旧抛异常，不会被缓存。
-- `OrderedDict` + FIFO 淘汰，上限 `_CACHE_MAX = 2048` 条，单条只存一个哈希。
+- `OrderedDict` + LRU 淘汰（命中后移到末尾），上限 `_CACHE_MAX = 2048` 条，单条只存一个哈希。
 - `terminate()` 时把 `jsonschema.validate` 原样还原，关闭插件后行为与官方完全一致。
 
 ## 安装
@@ -86,7 +87,7 @@ AstrBot 管理面板 → 插件管理 → 安装插件 → 输入本仓库地址
 
 **方式二：WebUI 上传**
 
-AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_plugin_schema_cache-v1.0.5.zip` → 重启。
+AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_plugin_schema_cache-v1.0.6.zip` → 重启。
 
 **方式三：手动拷贝**
 
@@ -127,7 +128,7 @@ AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_pl
 
 | 参数 | 位置 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `_CACHE_MAX` | `main.py` 顶部 | 2048 | 缓存条目上限，超出按 FIFO 淘汰。工具数量上百的机器建议不低于 1024 |
+| `_CACHE_MAX` | `main.py` 顶部 | 2048 | 缓存条目上限，超出按 LRU 淘汰。工具数量上百的机器建议不低于 1024 |
 
 日志级别为 INFO，运行期不打日志，不会污染 journal。关闭插件时会打印累计命中数：
 
@@ -185,7 +186,8 @@ AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_pl
 | v1.0.2 | 改为代理 `jsonschema.validate()`，覆盖 pydantic 内部路径与显式调用路径；增加启动自检、强引用保护与 FIFO 淘汰；两台实机验证通过 |
 | v1.0.3 | 文档规范化：设备名改为芯片名、版本号与简介更新（功能与 v1.0.2 相同） |
 | v1.0.4 | 补全发布元数据（分类、标签、平台、版本范围），规范 logger 用法 |
-| v1.0.5 | 最终版本：更新简介，采用官方吉祥物表情作 logo |
+| v1.0.5 | 更新简介，采用官方吉祥物表情作 logo |
+| v1.0.6 | 修复缓存 id 复用误命中、额外参数误命中两个 bug；文档 FIFO 更正为 LRU |
 
 ## 卸载
 
@@ -200,7 +202,6 @@ systemctl restart astrbot
 
 ## 致谢
 
-- 原始实现（v1.0.2 代理 `jsonschema.validate` 的缓存方案）：**doubao**
 - 本版本维护与实机调优：**fk**
 
 ## 许可证

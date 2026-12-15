@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ToolSchema 参数校验缓存（可开关）v1.0.5
+"""ToolSchema 参数校验缓存（可开关）v1.0.6
 
 为什么 v1.0.0 无效：
     ToolSchema.validate_parameters 被声明为 pydantic 的
@@ -8,8 +8,8 @@
     虽然打印了"已接管"，实际走的仍是原函数。
 
 正确做法：
-    在真正被调用的入口 jsonschema.validate() 上做代理，按
-    (schema 对象身份, instance 内容 sha1) 缓存"已通过"的校验结果。
+    在真正被调用的入口 jsonschema.validate() 上做代理，仅当 schema
+    是官方 META_SCHEMA 且无额外参数时，按 instance 内容 sha1 缓存已通过的校验结果。
     在 RK3566 芯片上实测：单次 ToolSchema 构造 113.8ms -> 0.29ms。
 """
 
@@ -30,7 +30,6 @@ _state = {
     "hits": 0,
     "misses": 0,
     "cache": None,
-    "schema_refs": None,
     "orig": None,
 }
 
@@ -47,33 +46,35 @@ except Exception:  # pragma: no cover
     _ToolSchema = None
 
 
-def _build_key(instance, schema):
-    sid = id(schema)
-    refs = _state["schema_refs"]
-    if sid not in refs:
-        # 持有强引用，防止 schema 被回收后 id 被别的对象复用
-        refs[sid] = schema
-        if len(refs) > 64:
-            refs.pop(next(iter(refs)))
-    blob = json.dumps(instance, sort_keys=True, ensure_ascii=False, default=str)
-    return (sid, hashlib.sha1(blob.encode("utf-8", "replace")).hexdigest())
+def _build_key(instance):
+    # 只对 AstrBot 的固定 META_SCHEMA 做缓存，schema 本身就是模块级单例，
+    # 无需把 id(schema) 放进键，从根本上避免对象回收后 id 复用导致的误命中。
+    # 刻意不设字符串兜底：遇到非 JSON 对象直接抛异常，由调用方 try/except
+    # 回退到原校验（不缓存），避免不同对象转成同字符串造成键碰撞。
+    blob = json.dumps(instance, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha1(blob.encode("utf-8", "replace")).hexdigest()
 
 
 def _fast_validate(instance, schema, *args, **kwargs):
+    orig = _state["orig"]
+    # 只在“校验对象就是官方 META_SCHEMA 且没有额外参数”时走缓存；
+    # 其余情况（format_checker / cls / 其它 schema）一律透传，绝不影响别的调用方。
+    if schema is not jsonschema.Draft202012Validator.META_SCHEMA or args or kwargs:
+        return orig(instance, schema, *args, **kwargs)
     cache = _state["cache"]
     try:
-        key = _build_key(instance, schema)
+        key = _build_key(instance)
     except Exception:
-        return _state["orig"](instance, schema, *args, **kwargs)
+        return orig(instance, schema, *args, **kwargs)
     if key in cache:
         _state["hits"] += 1
-        cache.move_to_end(key)
+        cache.move_to_end(key)   # LRU: 命中后移到末尾
         return None
-    result = _state["orig"](instance, schema, *args, **kwargs)
+    result = orig(instance, schema, *args, **kwargs)
     _state["misses"] += 1
     cache[key] = 1
     if len(cache) > _CACHE_MAX:
-        cache.popitem(last=False)
+        cache.popitem(last=False)  # 淘汰最久未使用
     return result
 
 
@@ -89,7 +90,6 @@ def _apply_patch():
         return True
     _state["orig"] = jsonschema.validate
     _state["cache"] = OrderedDict()
-    _state["schema_refs"] = {}
     jsonschema.validate = _fast_validate
     _state["applied"] = True
     ok = jsonschema.validate is _fast_validate
@@ -139,8 +139,8 @@ if _API_OK:
     @register(
         _PLUGIN_NAME,
         "fk",
-        "本插件用于消除低配（中配 高配）机器人反复校验 META_SCHEMA 的 CPU 尖峰，加速您的机器人回复消息的速度，如果有问题，请到github上反馈。1.0.5是最终版本。要是astrbot的版本更新导致插件失效的问题，本人会尽量及时更新！",
-        "1.0.5",
+        "让机器人回复更快、不再卡顿！配置不高的设备效果最明显（高配设备变化可能不大）。这是最终版本；如果以后 AstrBot 更新导致插件失效，我会尽快跟进修复。有问题欢迎到 GitHub 反馈。",
+        "1.0.6",
     )
     class SchemaCachePlugin(Star):
         def __init__(self, context: Context):
