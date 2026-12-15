@@ -1,7 +1,7 @@
 # ToolSchema 校验缓存
 
 > AstrBot 插件 · `astrbot_plugin_schema_cache` · v1.0.3
-> 作用：消除低配设备上反复校验 JSON Schema 造成的单核满载，让回复重新变快。
+> 作用：消除低配设备上反复校验 JSON Schema 造成的单核满载，让回复重新变快。（高端设置上没有具体实验）
 
 ---
 
@@ -186,7 +186,7 @@ systemctl restart astrbot
 
 ## 十二、作者
 
-doubao · 2026-12-15
+fk · 2026-12-15
 ---
 
 ## 维护者
