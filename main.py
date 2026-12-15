@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ToolSchema 参数校验缓存（可开关）v1.0.3
+"""ToolSchema 参数校验缓存（可开关）v1.0.4
 
 为什么 v1.0.0 无效：
     ToolSchema.validate_parameters 被声明为 pydantic 的
@@ -140,7 +140,7 @@ if _API_OK:
         _PLUGIN_NAME,
         "fk",
         "缓存 JSON Schema 校验结果，消除低配机器上反复校验 META_SCHEMA 的 CPU 尖峰。可在插件管理中随时启用/关闭，关闭即恢复原生行为。（注：高端设备上没有实验，安装此插件可能无明显变化）",
-        "1.0.3",
+        "1.0.4",
     )
     class SchemaCachePlugin(Star):
         def __init__(self, context: Context):

@@ -1,6 +1,6 @@
 # ToolSchema 校验缓存
 
-![version](https://img.shields.io/badge/version-v1.0.3-blue)
+![version](https://img.shields.io/badge/version-v1.0.4-blue)
 ![AstrBot](https://img.shields.io/badge/AstrBot-4.x-orange)
 ![Python](https://img.shields.io/badge/Python-3.8%2B-green)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)
@@ -86,7 +86,7 @@ AstrBot 管理面板 → 插件管理 → 安装插件 → 输入本仓库地址
 
 **方式二：WebUI 上传**
 
-AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_plugin_schema_cache-v1.0.3.zip` → 重启。
+AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_plugin_schema_cache-v1.0.4.zip` → 重启。
 
 **方式三：手动拷贝**
 
@@ -184,6 +184,7 @@ AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_pl
 | v1.0.1 | 未发布 |
 | v1.0.2 | 改为代理 `jsonschema.validate()`，覆盖 pydantic 内部路径与显式调用路径；增加启动自检、强引用保护与 FIFO 淘汰；两台实机验证通过 |
 | v1.0.3 | 文档规范化：设备名改为芯片名、版本号与简介更新（功能与 v1.0.2 相同） |
+| v1.0.4 | 补全发布元数据（分类、标签、平台、版本范围），规范 logger 用法 |
 
 ## 卸载
 
