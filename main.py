@@ -30,6 +30,7 @@ _state = {
     "hits": 0,
     "misses": 0,
     "cache": None,
+    "cache_max": 2048,
     "orig": None,
 }
 
@@ -73,7 +74,7 @@ def _fast_validate(instance, schema, *args, **kwargs):
     result = orig(instance, schema, *args, **kwargs)
     _state["misses"] += 1
     cache[key] = 1
-    if len(cache) > _CACHE_MAX:
+    if len(cache) > _state["cache_max"]:
         cache.popitem(last=False)  # 淘汰最久未使用
     return result
 
@@ -95,7 +96,7 @@ def _apply_patch():
     ok = jsonschema.validate is _fast_validate
     logger.info(
         "[schema-cache] 已代理 jsonschema.validate（缓存上限 %d 条），生效=%s",
-        _CACHE_MAX, ok,
+        _state["cache_max"], ok,
     )
     return ok
 
@@ -139,7 +140,7 @@ if _API_OK:
     @register(
         _PLUGIN_NAME,
         "fk",
-        "让机器人回复更快、不再卡顿！配置不高的设备效果最明显（高配设备变化可能不大）。这可能是最终版本（除非发现bug）；如果以后 AstrBot 更新导致插件失效，我会尽快跟进修复。有问题欢迎到 GitHub 反馈。",
+        "让机器人回复更快、不再卡顿！配置不高的设备效果最明显（高配设备变化可能不大）。这是最终版本（除非发现bug）；如果以后 AstrBot 更新导致插件失效，我会尽快跟进修复。有问题欢迎到 GitHub 反馈。",
         "1.0.6",
     )
     class SchemaCachePlugin(Star):
@@ -147,6 +148,13 @@ if _API_OK:
             super().__init__(context)
 
         async def initialize(self):
+            # 从插件配置读取缓存上限（保存后 AstrBot 会热重载插件）
+            cfg = getattr(self, "config", None) or {}
+            try:
+                val = int(cfg.get("cache_max", 2048))
+                _state["cache_max"] = max(64, min(65536, val))
+            except (TypeError, ValueError):
+                _state["cache_max"] = 2048
             if _apply_patch():
                 _self_test()
 
