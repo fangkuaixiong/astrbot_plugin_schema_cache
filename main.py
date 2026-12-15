@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ToolSchema 参数校验缓存（可开关）v1.0.2
+"""ToolSchema 参数校验缓存（可开关）v1.0.3
 
 为什么 v1.0.0 无效：
     ToolSchema.validate_parameters 被声明为 pydantic 的
@@ -10,18 +10,16 @@
 正确做法：
     在真正被调用的入口 jsonschema.validate() 上做代理，按
     (schema 对象身份, instance 内容 sha1) 缓存"已通过"的校验结果。
-    实测 211（RK3566）：单次 ToolSchema 构造 113.8ms -> 0.29ms。
+    在 RK3566 芯片上实测：单次 ToolSchema 构造 113.8ms -> 0.29ms。
 """
 
 import hashlib
 import json
-import logging
 import time
 from collections import OrderedDict
 
 import jsonschema
-
-logger = logging.getLogger("astrbot")
+from astrbot.api import logger
 
 _PLUGIN_NAME = "astrbot_plugin_schema_cache"
 _CACHE_MAX = 2048
