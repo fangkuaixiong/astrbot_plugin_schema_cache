@@ -7,7 +7,7 @@
 
 > **仓库地址**：`https://github.com/fangkuaixiong/astrbot_plugin_schema_cache`
 
-让机器人回复更快、不再卡顿！配置不高的设备效果最明显（高配设备变化可能不大）。这是最终版本（除非发现bug）；如果以后 AstrBot 更新导致插件失效，我会尽快跟进修复。有问题欢迎到 GitHub 反馈。
+让机器人回复更快、不再卡顿！配置不高的设备效果最明显（高配设备变化可能不大）。这是最终版本（除非有bug）；如果以后 AstrBot 更新导致插件失效，我会尽快跟进修复。有问题欢迎到 GitHub 反馈。
 
 ---
 
@@ -202,6 +202,7 @@ systemctl restart astrbot
 
 ## 致谢
 
+- 原始实现（v1.0.2 代理 `jsonschema.validate` 的缓存方案）
 - 本版本维护与实机调优：**fk**
 
 ## 许可证
