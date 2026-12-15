@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ToolSchema 参数校验缓存（可开关）v1.0.4
+"""ToolSchema 参数校验缓存（可开关）v1.0.5
 
 为什么 v1.0.0 无效：
     ToolSchema.validate_parameters 被声明为 pydantic 的
@@ -139,8 +139,8 @@ if _API_OK:
     @register(
         _PLUGIN_NAME,
         "fk",
-        "缓存 JSON Schema 校验结果，消除低配机器上反复校验 META_SCHEMA 的 CPU 尖峰。可在插件管理中随时启用/关闭，关闭即恢复原生行为。（注：高端设备上没有实验，安装此插件可能无明显变化）",
-        "1.0.4",
+        "本插件用于消除低配（中配 高配）机器人反复校验 META_SCHEMA 的 CPU 尖峰，加速您的机器人回复消息的速度，如果有问题，请到github上反馈。1.0.5是最终版本。要是astrbot的版本更新导致插件失效的问题，本人会尽量及时更新！",
+        "1.0.5",
     )
     class SchemaCachePlugin(Star):
         def __init__(self, context: Context):
