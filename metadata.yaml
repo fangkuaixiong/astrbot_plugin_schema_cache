@@ -1,6 +1,36 @@
 name: astrbot_plugin_schema_cache
 display_name: ToolSchema 校验缓存
-version: v1.0.3
 author: fk
+version: "1.0.3"
 desc: 缓存 JSON Schema 校验结果，消除低配机器上反复校验 META_SCHEMA 的 CPU 尖峰。可在插件管理中随时启用/关闭，关闭即恢复原生行为。（注：高端设备上没有实验，安装此插件可能无明显变化）
-repo: "https://github.com/GITHUB_USER/astrbot_plugin_schema_cache"
+
+short_desc: 缓存工具 schema 校验结果，消除低配设备 CPU 尖峰，让回复更快
+repo: https://github.com/fangkuixiong/astrbot_plugin_schema_cache
+category: utility
+tags:
+  - 实用工具
+  - 性能优化
+  - 缓存
+social_link: https://github.com/fangkuixiong
+support_platforms:
+  - aiocqhttp
+  - qq_official
+  - qq_official_webhook
+  - telegram
+  - wecom
+  - wecom_ai_bot
+  - lark
+  - dingtalk
+  - discord
+  - slack
+  - kook
+  - vocechat
+  - weixin_official_account
+  - weixin_oc
+  - satori
+  - misskey
+  - line
+  - matrix
+  - mattermost
+  - webchat
+astrbot_version: ">=4.16,<5"
