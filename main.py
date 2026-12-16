@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""ToolSchema 参数校验缓存（可开关）v1.0.9
+"""ToolSchema 参数校验缓存（可开关）v1.1.1
 
 在 jsonschema.validate() 入口做代理，仅缓存已经通过官方 META_SCHEMA
 校验的 JSON 原生参数对象。非 JSON 原生类型不参与缓存，避免不同 Python
 类型被 JSON 序列化成相同内容后发生错误命中。
 """
 
+import asyncio
 import hashlib
 import json
 import math
@@ -14,6 +15,11 @@ from collections import OrderedDict
 
 import jsonschema
 from astrbot.api import logger
+try:
+    from astrbot.api.web import json_response
+    _WEB_OK = True
+except Exception:  # pragma: no cover
+    _WEB_OK = False
 
 _PLUGIN_NAME = "astrbot_plugin_schema_cache"
 _MARK = "_schema_cache_wrapper"
@@ -135,61 +141,85 @@ def _make_wrapper(orig):
     # 便于使用 functools.wraps 的第三方包装器暴露调用链，
     # 使热重载能够找到并重新启用已有包装器，而不是把缓存层移到外层。
     fast_validate.__wrapped__ = orig
+    # 暴露状态句柄，供"配置关闭时沿 __wrapped__ 链禁用孤儿"使用
+    wrapper_state["code"] = fast_validate.__code__
+    fast_validate._schema_cache_wrapper_state = wrapper_state
     return fast_validate, wrapper_state
 
-def _find_own_wrapper(callable_obj, target, max_depth=32):
-    """沿 __wrapped__ 链查找本插件包装器；不执行任何第三方代码。"""
+def _get_own_wrapper_state(callable_obj):
+    """只识别真正的本插件包装器，不把 wraps 复制的属性误认成包装器。
+
+    functools.wraps 会复制被包装函数的 __dict__，所以不能只看 _MARK。
+    本插件包装器状态中保存了创建时的 code object；只有函数自身 code
+    与该对象一致，才算真正的包装器。第三方外层包装器即使复制了属性，
+    其 code object 也不同。
+    """
+    state = getattr(callable_obj, "_schema_cache_wrapper_state", None)
+    if not isinstance(state, dict):
+        return None
+    if getattr(callable_obj, "__code__", None) is not state.get("code"):
+        return None
+    return state
+
+
+def _find_own_wrapper(callable_obj, target=None, max_depth=64):
+    """沿 __wrapped__ 链查找真正的本插件包装器。"""
     current = callable_obj
     seen = set()
     for _ in range(max_depth):
-        if current is target:
-            return True
-        obj_id = id(current)
-        if obj_id in seen:
-            return False
-        seen.add(obj_id)
+        if current is None or id(current) in seen:
+            return None
+        seen.add(id(current))
+        if target is not None and current is target:
+            return _get_own_wrapper_state(current)
+        state = _get_own_wrapper_state(current)
+        if state is not None:
+            return state
         current = getattr(current, "__wrapped__", None)
-        if current is None:
-            return False
-    return False
+    return None
 
 
 def _apply_patch():
     current = jsonschema.validate
     current_wrapper = _state.get("wrapper")
     wrapper_state = _state.get("wrapper_state")
-    previous_orig = _state.get("orig")
 
-    if current is current_wrapper and wrapper_state is not None:
-        wrapper_state["enabled"] = True
-        _state["enabled"] = True
-        _state["applied"] = True
-        logger.info("[schema-cache] 检测到本插件补丁已存在，重新启用")
-        return True
-
-    # 如果第三方使用 functools.wraps 保留了 __wrapped__ 链，直接重新启用
-    # 链中的旧包装器，避免把缓存层移动到第三方包装器外面。
+    # 本模块状态仍在：优先在当前调用链中重新启用原包装器，绝不重建
+    # 包装器或把它移动到第三方包装器外层。
     if current_wrapper is not None and wrapper_state is not None:
-        if _find_own_wrapper(current, current_wrapper):
+        found_state = _find_own_wrapper(current, current_wrapper)
+        if found_state is wrapper_state:
             wrapper_state["enabled"] = True
             _state["enabled"] = True
             _state["applied"] = True
-            logger.info("[schema-cache] 在第三方包装链中找到本插件补丁，已重新启用")
+            logger.info("[schema-cache] 在当前调用链中找到本插件补丁，已重新启用")
             return True
 
-        # 上次卸载后若有不暴露 __wrapped__ 的第三方包装器替换入口，
-        # 无法安全地把缓存层插回其内部。此时宁可不启用缓存，也不覆盖
-        # 或改变第三方包装器的执行顺序。
-        if previous_orig is not None and current is not previous_orig:
-            _state["enabled"] = False
-            _state["applied"] = False
-            logger.warning(
-                "[schema-cache] 检测到无法检查内部调用链的第三方包装器，"
-                "为避免改变插件执行顺序，本次跳过缓存补丁"
-            )
-            return False
+    # 模块被重新导入导致插件状态丢失时，旧包装器闭包可能仍引用旧模块
+    # 状态。此时不能把旧计数器/缓存接到新实例，也不能重建或移动包装器。
+    # 将可精确识别的旧包装器安全旁路，本次跳过缓存，交由下一次干净加载安装。
+    orphan_state = _find_own_wrapper(current)
+    if orphan_state is not None:
+        orphan_state["enabled"] = False
+        _state["enabled"] = False
+        _state["applied"] = False
+        logger.warning(
+            "[schema-cache] 检测到上次模块遗留的包装器；已安全旁路旧缓存，"
+            "本次不重排第三方包装链。请完整重启 AstrBot 后重新启用"
+        )
+        return False
 
-    # 首次安装，或上次卸载后入口已恢复为原函数：安全创建新包装器。
+    # 若入口仍是本插件旧版本留下的标记函数，但无法通过 code object
+    # 精确识别（例如第三方包装器复制了标记），绝不沿链剥离或重建。
+    if getattr(current, _MARK, False):
+        _state["enabled"] = False
+        _state["applied"] = False
+        logger.warning(
+            "[schema-cache] 发现无法安全识别的包装器标记，跳过补丁以保护第三方调用链"
+        )
+        return False
+
+    # 第一次安装，或入口已恢复到未包装函数：正常安装。
     _state["orig"] = current
     _state["cache"] = _state["cache"] or OrderedDict()
     wrapper, wrapper_state = _make_wrapper(current)
@@ -203,6 +233,8 @@ def _apply_patch():
         _state["cache_max"], _state["applied"],
     )
     return _state["applied"]
+
+
 
 def _self_test():
     if _ToolSchema is None or not _state["enabled"]:
@@ -228,6 +260,9 @@ def _self_test():
         cost_ms = (time.perf_counter() - t0) * 1000
         hit_delta = _state["hits"] - hits_before
         miss_delta = _state["misses"] - misses_before
+        # 自检计数不进总账：回滚，避免每次重载把命中率轻微拉低
+        _state["hits"] = hits_before
+        _state["misses"] = misses_before
         if hit_delta >= 2 and miss_delta >= 1:
             logger.info(
                 "[schema-cache] 自检通过：3 次构造 %.2f ms，MISS +%d，HIT +%d",
@@ -269,11 +304,40 @@ if _API_OK:
         _PLUGIN_NAME,
         "fk",
         "让机器人回复更快、不再卡顿！配置不高的设备效果最明显（高配设备变化可能不大）。插件保持轻量设计；如果 AstrBot 更新导致插件失效，会继续跟进适配。有问题欢迎到 GitHub 反馈。",
-        "1.0.9",
+        "1.1.1",
     )
     class SchemaCachePlugin(Star):
         def __init__(self, context: Context):
             super().__init__(context)
+            self._selftest_task = None
+            if _WEB_OK and hasattr(context, "register_web_api"):
+                try:
+                    context.register_web_api(
+                        f"/{_PLUGIN_NAME}/stats",
+                        self.page_stats,
+                        ["GET"],
+                        "Schema 缓存统计",
+                    )
+                except Exception as exc:
+                    logger.warning("[schema-cache] 注册统计页面接口失败: %s", exc)
+
+        async def page_stats(self):
+            """返回缓存实时统计，供独立插件页面展示。"""
+            hits = _state["hits"]
+            misses = _state["misses"]
+            total = hits + misses
+            cache = _state["cache"]
+            return json_response({
+                "applied": bool(_state["applied"]),
+                "enabled": bool(_state["enabled"]),
+                "hits": hits,
+                "misses": misses,
+                "total": total,
+                "hit_rate": round(hits / total * 100, 2) if total else 0,
+                "cache_size": len(cache) if cache is not None else 0,
+                "cache_max": _state["cache_max"],
+                "version": "1.1.1",
+            })
 
         async def initialize(self):
             # 从插件配置读取缓存上限（保存后 AstrBot 会热重载插件）
@@ -287,6 +351,20 @@ if _API_OK:
             except (TypeError, ValueError, OverflowError):
                 _state["cache_max"] = 2048
 
+            # enabled 总开关：关闭时不接管校验入口，等同于只停缓存不停插件
+            enabled = cfg.get("enabled", True)
+            if isinstance(enabled, bool) and not enabled:
+                _remove_patch()
+                # 崩溃重载后 _state 全新但孤儿 wrapper 仍可能 enabled：
+                # 只要入口带本插件标记，就沿链找到它的 wrapper_state 强制禁用。
+                # 即使模块状态因重载而丢失，也只禁用能够通过 code object
+                # 精确识别的本插件包装器；不误伤 wraps 复制了属性的第三方函数。
+                orphan_state = _find_own_wrapper(jsonschema.validate)
+                if orphan_state is not None:
+                    orphan_state["enabled"] = False
+                logger.info("[schema-cache] 已在配置中关闭缓存，校验入口保持原生")
+                return
+
             # 配置热重载时立即按新上限收缩已有缓存。
             cache = _state.get("cache")
             if cache is not None:
@@ -294,7 +372,17 @@ if _API_OK:
                     cache.popitem(last=False)
 
             if _apply_patch():
-                _self_test()
+                # 自检挪出启动关键路径：延迟几秒执行，避免低配机首跑 miss 阻塞启动
+                async def _delayed_self_test():
+                    await asyncio.sleep(3)
+                    _self_test()
+                # 持有强引用，避免事件循环只存弱引用时任务被提前 GC
+                self._selftest_task = asyncio.create_task(_delayed_self_test())
 
         async def terminate(self):
+            # 卸载时取消尚未执行的自检，避免停 plugin 后仍跑一次自检
+            task = getattr(self, "_selftest_task", None)
+            if task is not None and not task.done():
+                task.cancel()
+                self._selftest_task = None
             _remove_patch()

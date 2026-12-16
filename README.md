@@ -1,6 +1,6 @@
 # ToolSchema 校验缓存
 
-![version](https://img.shields.io/badge/version-v1.0.9-blue)
+![version](https://img.shields.io/badge/version-v1.1.1-blue)
 ![AstrBot](https://img.shields.io/badge/AstrBot-4.x-orange)
 ![Python](https://img.shields.io/badge/Python-3.8%2B-green)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)
@@ -80,9 +80,15 @@ def _fast_validate(instance, schema, *args, **kwargs):
 
 - **键 = 参数内容 SHA-256**。只接受精确的 JSON 原生类型（`dict`、`list`、`str`、`int`、`float`、`bool`、`None`），字典键必须是字符串；元组、自定义对象、非有限浮点数等不参与缓存，直接走原生校验，避免 Python 对象被 JSON 序列化时发生类型碰撞。
 - 只在校验对象是官方 `META_SCHEMA`（模块级单例）且无额外参数时走缓存，其余调用一律透传，绝不影响别的插件。
+- **设计边界**：本插件只优化 AstrBot 对 META_SCHEMA 的工具参数校验——这是每次构造工具都跑、最耗 CPU 的唯一热路径。其它插件用自己的 schema 调用 `jsonschema.validate` 时原样透传、不做缓存，这是刻意的安全取舍：避免影响第三方插件校验行为，也避免外部 registry 引用导致的误缓存。
 - 只缓存**校验通过**的结果；校验失败照旧抛异常，不会被缓存。
 - `OrderedDict` + LRU 淘汰（命中后移到末尾），默认上限 2048 条，单条只存一个 SHA-256 哈希。
-- `terminate()` 时禁用本轮包装器；如果当前入口仍是本插件包装器则恢复原函数。如果其它插件已经在外层包装，本插件不会覆盖它。热重载时会尝试沿 `__wrapped__` 链重新启用原包装器；若第三方包装器不暴露调用链，则为避免改变执行顺序，本插件会跳过重新安装缓存并输出警告。
+- `terminate()` 时禁用本轮包装器；如果当前入口仍是本插件包装器则恢复原函数。如果其它插件已经在外层包装，本插件不会覆盖它。同一模块状态仍在时，热重载会沿 `__wrapped__` 链识别并原位重新启用本插件包装器：除 `_MARK` 外，还核对包装器自身的 code object，避免把 `functools.wraps` 复制到第三方函数上的属性误认为本插件包装器。若模块状态已丢失但旧包装器仍残留，则将旧缓存旁路并跳过本次补丁；需要完整重启 AstrBot 后再启用，避免旧闭包继续引用旧统计状态，也不剥离或重排第三方包装器。
+
+## 运行环境
+
+- AstrBot：`4.30.0 <= version < 5.0`（统计视图使用 `views/` 与插件 Web API）。
+- Python：以所安装 AstrBot 版本的官方运行环境要求为准；插件代码本身使用 Python 3.8+ 语法，但这不代表旧 Python 可以运行较新版本的 AstrBot。
 
 ## 安装
 
@@ -92,11 +98,11 @@ AstrBot 管理面板 → 插件管理 → 安装插件 → 输入本仓库地址
 
 **方式二：WebUI 上传**
 
-AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_plugin_schema_cache-v1.0.9.zip` → 重启。
+AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_plugin_schema_cache-v1.1.1.zip` → 重启。
 
 **方式三：手动拷贝**
 
-把压缩包中的 `main.py`、`metadata.yaml`、`_conf_schema.json`、`README.md`、`LICENSE` 和 `logo.png` 一并放到插件目录下的 `astrbot_plugin_schema_cache/` 文件夹里，然后 `systemctl restart astrbot`。
+将压缩包**完整解压**到插件目录下的 `astrbot_plugin_schema_cache/` 文件夹，确保 `main.py`、`metadata.yaml`、`_conf_schema.json`、`README.md`、`LICENSE`、`logo.png` 以及整个 `views/` 目录都保留，然后 `systemctl restart astrbot`。
 
 | 环境 | 插件目录 |
 | --- | --- |
@@ -130,10 +136,17 @@ AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_pl
 > 1. `cmd_config.json` 带 UTF-8 BOM，脚本读写请用 `encoding="utf-8-sig"`，否则 JSON 解析报错。
 > 2. WebUI 里点开关请一次一下、等状态稳定再点第二次。连续快速重启会打断正在初始化的其它插件。
 
+## 统计页面
+
+插件提供一个独立 WebUI 页面，实时展示缓存运行情况：命中数、未命中数、命中率、当前缓存条数/上限、启用状态。
+
+打开方式：AstrBot WebUI → 插件管理 → 找到本插件 → 插件详情页 → 打开「缓存统计」视图。页面顶部「刷新」按钮可手动更新数据（统计为运行期实时值，插件重载后清零）。
+
 ## 调优
 
 | 参数 | 位置 | 默认 | 说明 |
 | --- | --- | --- | --- |
+| `enabled` | 插件配置页 | true | 总开关。关闭后不再接管校验入口（等同原生校验），无需卸载插件。保存后自动重载生效 |
 | `cache_max` | 插件配置页（或 `_conf_schema.json`） | 2048 | 缓存条目上限，超出按 LRU 淘汰。工具数量上百的机器可调到 4096。保存并触发插件重载后生效；重载时会立即按新上限收缩已有缓存 |
 
 启动日志会打印当前生效的缓存上限：`已代理 jsonschema.validate（缓存上限 N 条）`。日志级别为 INFO，运行期不打日志，不会污染 journal。关闭插件时会打印累计命中数：
@@ -178,8 +191,8 @@ AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_pl
 
 ## 兼容性
 
-- 元数据声明兼容范围：AstrBot `>=4.16,<5`；目前文档记录的实测版本为 4.30.x。其它版本仍需确认校验是否经过 `jsonschema.validate`。
-- Python 3.12（RK3566 芯片）、Python 3.13（Amlogic S805 芯片）实测通过
+- 元数据声明兼容范围：AstrBot `>=4.30.0,<5`。统计页面依赖 `views/` 与插件 Web API；4.30.0 以下版本不在本版支持范围内。
+- Python 3.12（RK3566 芯片）、Python 3.13（Amlogic S805 芯片）实测通过；实际 Python 版本应满足所安装 AstrBot 版本的官方要求。
 - 架构：armv7（Amlogic S805 / 983MB）与 aarch64（RK3566 / 3.8G）实测通过
 - 依赖：仅 `jsonschema`，AstrBot 本体已自带
 
@@ -192,15 +205,17 @@ AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_pl
 | v1.0.2 | 改为代理 `jsonschema.validate()`，覆盖 pydantic 内部路径与显式调用路径；增加启动自检、强引用保护与 FIFO 淘汰；两台实机验证通过 |
 | v1.0.3 | 文档规范化：设备名改为芯片名、版本号与简介更新（功能与 v1.0.2 相同） |
 | v1.0.4 | 补全发布元数据（分类、标签、平台、版本范围），规范 logger 用法 |
-| v1.0.5 | 更新简介，更新 logo |
+| v1.0.5 | 更新简介，采用自制log |
 | v1.0.6 | 修复缓存 id 复用误命中、额外参数误命中两个 bug；文档 FIFO 更正为 LRU；cache_max 可配置 |
 | v1.0.7 | 尝试增加缓存键类型保真；自检文案去设备相关硬编码 |
 | v1.0.8 | 仅缓存严格 JSON 原生类型，修复 tuple/list 与非字符串键碰撞；改用 SHA-256；配置重载立即收缩缓存；自检验证真实 HIT/MISS |
 | v1.0.9 | 增加循环引用和深层嵌套保护；通过 `__wrapped__` 链识别已有包装器；无法安全识别第三方包装链时跳过重装，避免改变插件执行顺序 |
+| v1.1.0 | 自检 task 强引用与卸载取消；新增 enabled 总开关、WebUI 统计页面；自检延迟执行不阻塞启动 |
+| v1.1.1 | 修复第三方 `functools.wraps` 复制标记导致的包装器误识别；不再重排调用链；完善旧模块残留处理、兼容范围与安装说明 |
 
 ## 卸载
 
-关闭插件会停用本插件的缓存逻辑；如果没有其它插件在外层包装 `jsonschema.validate`，会直接恢复原函数。若存在外层包装，本插件不会强行覆盖对方；若包装器保留 `__wrapped__` 链，可在热重载时重新启用原缓存层；若无法识别调用链，则安全跳过缓存安装。要彻底清除：
+关闭插件会停用本插件的缓存逻辑；如果没有其它插件在外层包装 `jsonschema.validate`，会直接恢复原函数。若存在外层包装，本插件不会强行覆盖对方。同一模块状态仍在时可原位恢复缓存包装器；若模块重载后只剩旧闭包，则旧包装器会被旁路，本次跳过缓存安装。此时请完整重启 AstrBot 后再启用。要彻底清除：
 
 ```bash
 rm -rf <数据目录>/plugins/astrbot_plugin_schema_cache
@@ -211,9 +226,18 @@ systemctl restart astrbot
 
 ## 致谢
 
-- 原始实现（v1.0.2 代理 `jsonschema.validate` 的缓存方案）
-- 本版本维护与实机调优：**fk**
+- 维护与实机调优：**fk**
 
 ## 许可证
 
 MIT License。详见 `LICENSE` 文件。
+
+
+## 更新日志
+
+### v1.1.1
+
+- 修复热重载时可能把第三方 `functools.wraps` 包装器误判为本插件包装器的问题。
+- 不再沿调用链剥离并重建包装器；恢复时保留第三方包装顺序。
+- 通过包装器 code object 精确识别本插件闭包，关闭缓存时也避免误禁用第三方包装器。
+- 明确统计视图的 AstrBot 版本要求，并修正手动安装时遗漏 `views/` 目录的问题。
