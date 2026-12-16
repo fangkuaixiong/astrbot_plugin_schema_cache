@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Schema 缓存统计</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 24px;
+           background: var(--dsh-bg, #f5f5f5); color: var(--dsh-fg, #222); }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    .sub { opacity: .7; font-size: 13px; margin-bottom: 20px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; }
+    .card { border-radius: 12px; padding: 18px; background: var(--dsh-card, #fff);
+            box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+    .label { font-size: 12px; opacity: .7; }
+    .value { font-size: 28px; font-weight: 600; margin-top: 6px; }
+    .bar { height: 8px; border-radius: 4px; background: rgba(128,128,128,.2); margin-top: 14px; overflow: hidden; }
+    .bar > i { display: block; height: 100%; background: #2e7d32; width: 0; transition: width .4s; }
+    .status { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px;
+              background: #e8f5e9; color: #2e7d32; }
+    .status.off { background: #ffebee; color: #c62828; }
+    button { margin-top: 20px; padding: 9px 18px; border: 0; border-radius: 8px; cursor: pointer;
+             background: #1a73e8; color: #fff; font-size: 14px; }
+    .foot { margin-top: 16px; font-size: 12px; opacity: .6; }
+  </style>
+</head>
+<body>
+  <h1>Schema 缓存统计</h1>
+  <div class="sub">实时查看工具 Schema 校验缓存的运行情况</div>
+  <div><span id="status" class="status">加载中…</span></div>
+
+  <div class="grid">
+    <div class="card"><div class="label">缓存命中</div><div class="value" id="hits">-</div></div>
+    <div class="card"><div class="label">未命中</div><div class="value" id="misses">-</div></div>
+    <div class="card"><div class="label">命中率</div><div class="value" id="rate">-</div>
+      <div class="bar"><i id="bar"></i></div></div>
+    <div class="card"><div class="label">当前缓存 / 上限</div><div class="value" id="size">-</div></div>
+  </div>
+
+  <button id="refresh">刷新</button>
+  <div class="foot" id="foot"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
