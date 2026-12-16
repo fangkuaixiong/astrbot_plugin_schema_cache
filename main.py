@@ -1,9 +1,18 @@
 # -*- coding: utf-8 -*-
-"""ToolSchema 参数校验缓存（可开关）v1.1.1
+"""ToolSchema 参数校验缓存（可开关）v1.1.2
 
 在 jsonschema.validate() 入口做代理，仅缓存已经通过官方 META_SCHEMA
 校验的 JSON 原生参数对象。非 JSON 原生类型不参与缓存，避免不同 Python
 类型被 JSON 序列化成相同内容后发生错误命中。
+
+v1.1.2：
+- 构造器接收 config：AstrBot 用 cls(context=..., config=...) 实例化插件，
+  旧版构造器拒绝 config 会被框架静默回退成无配置实例，导致配置项从未生效。
+- 命中/未命中/缓存/耗时统计放到 jsonschema 模块上的共享命名空间，
+  插件热重载后不再自废缓存，统计也不会归零。
+- 校验失败单独计数，不再污染命中率。
+- 记录原生校验耗时，统计页显示"累计节省时间"，可直接看出收益。
+- 自检不往缓存里留测试键。
 """
 
 import asyncio
@@ -11,7 +20,7 @@ import hashlib
 import json
 import math
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 import jsonschema
 from astrbot.api import logger
@@ -22,19 +31,40 @@ except Exception:  # pragma: no cover
     _WEB_OK = False
 
 _PLUGIN_NAME = "astrbot_plugin_schema_cache"
+_VERSION = "1.1.2"
 _MARK = "_schema_cache_wrapper"
 
-_state = {
-    "applied": False,
-    "enabled": False,
-    "hits": 0,
-    "misses": 0,
-    "cache": None,
-    "cache_max": 2048,
-    "orig": None,
-    "wrapper": None,
-    "wrapper_state": None,
-}
+# 共享状态挂在 jsonschema 模块上：插件模块被重新导入（热重载）时，
+# 新旧实例拿到的是同一个 dict，缓存、计数和包装器句柄都不会丢。
+_SHARED_ATTR = "_astrbot_schema_cache_shared"
+
+
+def _get_shared_state():
+    state = getattr(jsonschema, _SHARED_ATTR, None)
+    if isinstance(state, dict):
+        return state
+    state = {
+        "applied": False,
+        "enabled": False,
+        "hits": 0,
+        "misses": 0,
+        "failed": 0,
+        "saved": 0.0,
+        "native": deque(maxlen=64),
+        "cache": OrderedDict(),
+        "cache_max": 2048,
+        "orig": None,
+        "wrapper": None,
+        "wrapper_state": None,
+    }
+    try:
+        setattr(jsonschema, _SHARED_ATTR, state)
+    except Exception:  # pragma: no cover
+        pass
+    return state
+
+
+_state = _get_shared_state()
 
 try:
     from astrbot.api.star import Context, Star, register
@@ -102,6 +132,25 @@ def _build_key(instance):
     )
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
+
+def _avg_native_seconds():
+    samples = _state["native"]
+    if not samples:
+        return 0.0
+    return sum(samples) / len(samples)
+
+
+def _cfg_get(cfg, key, default=None):
+    """兼容 dict-like 的 AstrBotConfig，以及普通对象形式的配置。"""
+    if cfg is None:
+        return default
+    try:
+        value = cfg.get(key, default)
+    except Exception:
+        value = getattr(cfg, key, default)
+    return default if value is None else value
+
+
 def _make_wrapper(orig):
     """创建独立闭包，确保旧包装器被其它插件包住后也能安全旁路。"""
     wrapper_state = {"enabled": True}
@@ -124,12 +173,21 @@ def _make_wrapper(orig):
         cache = _state["cache"]
         if key in cache:
             _state["hits"] += 1
+            _state["saved"] += _avg_native_seconds()
             cache.move_to_end(key)
             return None
 
-        # miss 统计包含校验失败；只有校验成功才写入缓存。
         _state["misses"] += 1
-        result = orig(instance, schema, *args, **kwargs)
+        started = time.perf_counter()
+        try:
+            result = orig(instance, schema, *args, **kwargs)
+        except Exception:
+            # 校验失败单独计数：它同样占用了 CPU，但不属于"未命中"，
+            # 不应拉低命中率；失败结果也绝不写入缓存。
+            _state["failed"] += 1
+            _state["native"].append(time.perf_counter() - started)
+            raise
+        _state["native"].append(time.perf_counter() - started)
         cache[key] = 1
         while len(cache) > _state["cache_max"]:
             cache.popitem(last=False)
@@ -145,6 +203,7 @@ def _make_wrapper(orig):
     wrapper_state["code"] = fast_validate.__code__
     fast_validate._schema_cache_wrapper_state = wrapper_state
     return fast_validate, wrapper_state
+
 
 def _get_own_wrapper_state(callable_obj):
     """只识别真正的本插件包装器，不把 wraps 复制的属性误认成包装器。
@@ -184,9 +243,15 @@ def _apply_patch():
     current_wrapper = _state.get("wrapper")
     wrapper_state = _state.get("wrapper_state")
 
-    # 本模块状态仍在：优先在当前调用链中重新启用原包装器，绝不重建
-    # 包装器或把它移动到第三方包装器外层。
+    # 已有包装器：优先在当前调用链中重新启用，绝不重建，
+    # 也不把它移动到第三方包装器外层。热重载后共享状态仍在，
+    # 这里会直接命中，缓存与计数不受影响。
     if current_wrapper is not None and wrapper_state is not None:
+        if current is current_wrapper:
+            wrapper_state["enabled"] = True
+            _state["enabled"] = True
+            _state["applied"] = True
+            return True
         found_state = _find_own_wrapper(current, current_wrapper)
         if found_state is wrapper_state:
             wrapper_state["enabled"] = True
@@ -195,16 +260,15 @@ def _apply_patch():
             logger.info("[schema-cache] 在当前调用链中找到本插件补丁，已重新启用")
             return True
 
-    # 模块被重新导入导致插件状态丢失时，旧包装器闭包可能仍引用旧模块
-    # 状态。此时不能把旧计数器/缓存接到新实例，也不能重建或移动包装器。
-    # 将可精确识别的旧包装器安全旁路，本次跳过缓存，交由下一次干净加载安装。
+    # 只有共享状态也丢失（例如 jsonschema 被重新导入）时才会走到这里：
+    # 沿链禁用可精确识别的孤儿包装器，本次跳过，交由下一次干净加载安装。
     orphan_state = _find_own_wrapper(current)
     if orphan_state is not None:
         orphan_state["enabled"] = False
         _state["enabled"] = False
         _state["applied"] = False
         logger.warning(
-            "[schema-cache] 检测到上次模块遗留的包装器；已安全旁路旧缓存，"
+            "[schema-cache] 检测到无人认领的遗留包装器；已安全旁路，"
             "本次不重排第三方包装链。请完整重启 AstrBot 后重新启用"
         )
         return False
@@ -221,7 +285,8 @@ def _apply_patch():
 
     # 第一次安装，或入口已恢复到未包装函数：正常安装。
     _state["orig"] = current
-    _state["cache"] = _state["cache"] or OrderedDict()
+    if _state.get("cache") is None:
+        _state["cache"] = OrderedDict()
     wrapper, wrapper_state = _make_wrapper(current)
     _state["wrapper"] = wrapper
     _state["wrapper_state"] = wrapper_state
@@ -235,7 +300,6 @@ def _apply_patch():
     return _state["applied"]
 
 
-
 def _self_test():
     if _ToolSchema is None or not _state["enabled"]:
         return
@@ -244,12 +308,14 @@ def _self_test():
         "type": "object",
         "properties": {"__schema_cache_self_test__": {"type": "string"}},
     }
+    test_key = None
     try:
         # 清除本测试专用键，确保测试序列从一次 MISS 开始。
         test_key = _build_key(params)
         _state["cache"].pop(test_key, None)
         hits_before = _state["hits"]
         misses_before = _state["misses"]
+        saved_before = _state["saved"]
         t0 = time.perf_counter()
         for i in range(3):
             _ToolSchema(
@@ -263,6 +329,7 @@ def _self_test():
         # 自检计数不进总账：回滚，避免每次重载把命中率轻微拉低
         _state["hits"] = hits_before
         _state["misses"] = misses_before
+        _state["saved"] = saved_before
         if hit_delta >= 2 and miss_delta >= 1:
             logger.info(
                 "[schema-cache] 自检通过：3 次构造 %.2f ms，MISS +%d，HIT +%d",
@@ -276,6 +343,14 @@ def _self_test():
             )
     except Exception as e:
         logger.error("[schema-cache] 自检失败: %s", e)
+    finally:
+        # 自检不往缓存里留测试键
+        if test_key is not None:
+            try:
+                _state["cache"].pop(test_key, None)
+            except Exception:
+                pass
+
 
 def _remove_patch():
     if not _state["applied"]:
@@ -289,26 +364,31 @@ def _remove_patch():
         if jsonschema.validate is _state.get("wrapper") and _state["orig"] is not None:
             jsonschema.validate = _state["orig"]
         _state["applied"] = False
-        if _state["cache"] is not None:
-            _state["cache"].clear()
+        # 缓存内容与校验入口无关，保留下来，重载后可以直接继续命中。
         logger.info(
-            "[schema-cache] 已停用补丁（命中 %d / 未命中 %d）",
-            _state["hits"], _state["misses"],
+            "[schema-cache] 已停用补丁（命中 %d / 未命中 %d / 失败 %d）",
+            _state["hits"], _state["misses"], _state["failed"],
         )
     except Exception as e:
         logger.error("[schema-cache] 停用补丁失败: %s", e)
+
 
 if _API_OK:
 
     @register(
         _PLUGIN_NAME,
         "fk",
-        "让机器人回复更快、不再卡顿！配置不高的设备效果最明显（高配设备变化可能不大）。插件保持轻量设计；如果 AstrBot 更新导致插件失效，会继续跟进适配。有问题欢迎到 GitHub 反馈。",
-        "1.1.1",
+        "缓存已通过校验的工具参数组合，省掉 AstrBot 每轮重复做 JSON Schema 校验的主线程 CPU 开销。机器越弱、装的插件越多，收益越明显；高配设备通常感觉不到速度变化，但能减少无谓占用，高并发时更稳。插件不改动 AstrBot 核心文件，可在配置里随时开关；如果 AstrBot 更新导致插件失效，会继续跟进适配。有问题欢迎到 GitHub 反馈。",
+        _VERSION,
     )
     class SchemaCachePlugin(Star):
-        def __init__(self, context: Context):
+        # AstrBot 实例化插件时传的是 cls(context=..., config=plugin_config)；
+        # 若构造器只接受 context，框架会吞掉 TypeError 并用无 config 的方式重建，
+        # 结果 self.config 恒为 None、配置项永远读不到。这里显式接收 config。
+        def __init__(self, context: Context, config=None, **kwargs):
             super().__init__(context)
+            if config is not None:
+                self.config = config
             self._selftest_task = None
             if _WEB_OK and hasattr(context, "register_web_api"):
                 try:
@@ -325,6 +405,7 @@ if _API_OK:
             """返回缓存实时统计，供独立插件页面展示。"""
             hits = _state["hits"]
             misses = _state["misses"]
+            failed = _state["failed"]
             total = hits + misses
             cache = _state["cache"]
             return json_response({
@@ -332,33 +413,44 @@ if _API_OK:
                 "enabled": bool(_state["enabled"]),
                 "hits": hits,
                 "misses": misses,
+                "failed": failed,
                 "total": total,
                 "hit_rate": round(hits / total * 100, 2) if total else 0,
                 "cache_size": len(cache) if cache is not None else 0,
                 "cache_max": _state["cache_max"],
-                "version": "1.1.1",
+                "avg_native_ms": round(_avg_native_seconds() * 1000, 2),
+                "saved_seconds": round(_state["saved"], 1),
+                "version": _VERSION,
             })
 
         async def initialize(self):
-            # 从插件配置读取缓存上限（保存后 AstrBot 会热重载插件）
-            cfg = getattr(self, "config", None) or {}
+            # 从插件配置读取参数（保存后 AstrBot 会热重载插件）
+            cfg = getattr(self, "config", None)
+            raw_max = _cfg_get(cfg, "cache_max", 2048)
             try:
-                raw_val = cfg.get("cache_max", 2048)
-                if isinstance(raw_val, bool):
+                if isinstance(raw_max, bool):
                     raise ValueError("cache_max 不能是布尔值")
-                val = int(raw_val)
-                _state["cache_max"] = max(64, min(65536, val))
+                _state["cache_max"] = max(64, min(65536, int(raw_max)))
             except (TypeError, ValueError, OverflowError):
                 _state["cache_max"] = 2048
 
             # enabled 总开关：关闭时不接管校验入口，等同于只停缓存不停插件
-            enabled = cfg.get("enabled", True)
+            enabled = _cfg_get(cfg, "enabled", True)
+            if enabled is None:
+                enabled = True
+            if isinstance(enabled, str):
+                enabled = enabled.strip().lower() not in ("false", "0", "off", "no", "")
+            logger.info(
+                "[schema-cache] 读取配置：enabled=%s，cache_max=%d（配置来源：%s）",
+                enabled, _state["cache_max"],
+                "插件配置" if cfg is not None else "无（使用默认值）",
+            )
             if isinstance(enabled, bool) and not enabled:
                 _remove_patch()
-                # 崩溃重载后 _state 全新但孤儿 wrapper 仍可能 enabled：
+                # 崩溃重载后共享状态可能丢失但孤儿 wrapper 仍 enabled：
                 # 只要入口带本插件标记，就沿链找到它的 wrapper_state 强制禁用。
-                # 即使模块状态因重载而丢失，也只禁用能够通过 code object
-                # 精确识别的本插件包装器；不误伤 wraps 复制了属性的第三方函数。
+                # 只禁用能通过 code object 精确识别的本插件包装器，
+                # 不误伤 wraps 复制了属性的第三方函数。
                 orphan_state = _find_own_wrapper(jsonschema.validate)
                 if orphan_state is not None:
                     orphan_state["enabled"] = False

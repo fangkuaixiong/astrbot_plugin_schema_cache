@@ -1,10 +1,10 @@
 name: astrbot_plugin_schema_cache
 display_name: ToolSchema 校验缓存
 author: fk
-version: "1.1.1"
-desc: 让机器人回复更快、不再卡顿！配置不高的设备效果最明显（高配设备变化可能不大）。插件保持轻量设计；如果 AstrBot 更新导致插件失效，会继续跟进适配。有问题欢迎到 GitHub 反馈。
+version: "1.1.2"
+desc: 缓存已通过校验的工具参数组合，省掉 AstrBot 每轮重复做 JSON Schema 校验的主线程 CPU 开销。机器越弱、装的插件越多，收益越明显；高配设备通常感觉不到速度变化，但能减少无谓占用，高并发时更稳。插件不改动 AstrBot 核心文件，可在配置里随时开关；如果 AstrBot 更新导致插件失效，会继续跟进适配。有问题欢迎到 GitHub 反馈。
 
-short_desc: 让机器人回复更快、不再卡顿，低配设备效果最明显
+short_desc: 缓存重复的 JSON Schema 校验，省下这段主线程 CPU 开销
 repo: https://github.com/fangkuaixiong/astrbot_plugin_schema_cache
 category: utility
 tags:

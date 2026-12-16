@@ -13,8 +13,10 @@
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; }
     .card { border-radius: 12px; padding: 18px; background: var(--dsh-card, #fff);
             box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+    .card.wide { grid-column: span 2; }
     .label { font-size: 12px; opacity: .7; }
     .value { font-size: 28px; font-weight: 600; margin-top: 6px; }
+    .value small { font-size: 13px; font-weight: 400; opacity: .65; margin-left: 4px; }
     .bar { height: 8px; border-radius: 4px; background: rgba(128,128,128,.2); margin-top: 14px; overflow: hidden; }
     .bar > i { display: block; height: 100%; background: #2e7d32; width: 0; transition: width .4s; }
     .status { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px;
@@ -22,7 +24,7 @@
     .status.off { background: #ffebee; color: #c62828; }
     button { margin-top: 20px; padding: 9px 18px; border: 0; border-radius: 8px; cursor: pointer;
              background: #1a73e8; color: #fff; font-size: 14px; }
-    .foot { margin-top: 16px; font-size: 12px; opacity: .6; }
+    .foot { margin-top: 16px; font-size: 12px; opacity: .6; line-height: 1.7; }
   </style>
 </head>
 <body>
@@ -31,11 +33,15 @@
   <div><span id="status" class="status">加载中…</span></div>
 
   <div class="grid">
+    <div class="card wide"><div class="label">累计节省 CPU 时间</div>
+      <div class="value" id="saved">-</div></div>
     <div class="card"><div class="label">缓存命中</div><div class="value" id="hits">-</div></div>
     <div class="card"><div class="label">未命中</div><div class="value" id="misses">-</div></div>
     <div class="card"><div class="label">命中率</div><div class="value" id="rate">-</div>
       <div class="bar"><i id="bar"></i></div></div>
     <div class="card"><div class="label">当前缓存 / 上限</div><div class="value" id="size">-</div></div>
+    <div class="card"><div class="label">原生校验平均耗时</div><div class="value" id="native">-</div></div>
+    <div class="card"><div class="label">校验失败</div><div class="value" id="failed">-</div></div>
   </div>
 
   <button id="refresh">刷新</button>
