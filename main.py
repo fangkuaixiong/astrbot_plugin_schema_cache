@@ -1,24 +1,24 @@
 # -*- coding: utf-8 -*-
-"""ToolSchema 参数校验缓存（可开关）v1.1.2
+"""ToolSchema 参数校验缓存（可开关）v1.1.3
 
 在 jsonschema.validate() 入口做代理，仅缓存已经通过官方 META_SCHEMA
 校验的 JSON 原生参数对象。非 JSON 原生类型不参与缓存，避免不同 Python
 类型被 JSON 序列化成相同内容后发生错误命中。
 
-v1.1.2：
-- 构造器接收 config：AstrBot 用 cls(context=..., config=...) 实例化插件，
-  旧版构造器拒绝 config 会被框架静默回退成无配置实例，导致配置项从未生效。
-- 命中/未命中/缓存/耗时统计放到 jsonschema 模块上的共享命名空间，
-  插件热重载后不再自废缓存，统计也不会归零。
-- 校验失败单独计数，不再污染命中率。
-- 记录原生校验耗时，统计页显示"累计节省时间"，可直接看出收益。
-- 自检不往缓存里留测试键。
+v1.1.3：
+- 首次安装前确认 jsonschema.validate 仍是可识别的原生入口；第三方先行包装时
+  保守跳过，避免缓存命中绕过第三方日志、监控或附加逻辑。
+- 热重载无法确认旧包装器位置时，禁用已知旧缓存并跳过重装，不重排第三方调用链。
+- 不可缓存的 META_SCHEMA 调用也记录原生耗时和校验失败，但不计入缓存 MISS。
+- 自检结束后完整恢复缓存、LRU 顺序和统计快照，不污染运行数据。
+- 统计页将节省指标明确为按最近原生校验耗时估算的「预计节省校验耗时」。
 """
 
 import asyncio
 import hashlib
 import json
 import math
+import os
 import time
 from collections import OrderedDict, deque
 
@@ -31,7 +31,7 @@ except Exception:  # pragma: no cover
     _WEB_OK = False
 
 _PLUGIN_NAME = "astrbot_plugin_schema_cache"
-_VERSION = "1.1.2"
+_VERSION = "1.1.3"
 _MARK = "_schema_cache_wrapper"
 
 # 共享状态挂在 jsonschema 模块上：插件模块被重新导入（热重载）时，
@@ -159,16 +159,19 @@ def _make_wrapper(orig):
         if not wrapper_state["enabled"]:
             return orig(instance, schema, *args, **kwargs)
 
-        # 只缓存官方 META_SCHEMA 单例且无额外参数的调用，其余原样透传。
-        if schema is not jsonschema.Draft202012Validator.META_SCHEMA or args or kwargs:
+        # 其它 schema 原样透传。META_SCHEMA 的非缓存调用仍计入原生耗时与失败数，
+        # 但不计入 MISS，因为它没有参与缓存键查找。
+        if schema is not jsonschema.Draft202012Validator.META_SCHEMA:
             return orig(instance, schema, *args, **kwargs)
+        if args or kwargs:
+            return _call_native(orig, instance, schema, args, kwargs)
 
         try:
             key = _build_key(instance)
         except (TypeError, ValueError, OverflowError, RecursionError):
             # 非标准对象、循环引用、超深嵌套或无法安全序列化时，
-            # 完整回退原生入口，避免缓存层改变原有异常/校验语义。
-            return orig(instance, schema, *args, **kwargs)
+            # 完整回退原生入口，同时仍统计本次原生耗时和可能的校验失败。
+            return _call_native(orig, instance, schema, args, kwargs)
 
         cache = _state["cache"]
         if key in cache:
@@ -177,7 +180,6 @@ def _make_wrapper(orig):
             cache.move_to_end(key)
             return None
 
-        _state["misses"] += 1
         started = time.perf_counter()
         try:
             result = orig(instance, schema, *args, **kwargs)
@@ -187,6 +189,9 @@ def _make_wrapper(orig):
             _state["failed"] += 1
             _state["native"].append(time.perf_counter() - started)
             raise
+        # 只有成功完成的原生校验才记作 MISS；失败次数单独统计，
+        # 因此 hit_rate = hits / (hits + misses) 不会被失败调用稀释。
+        _state["misses"] += 1
         _state["native"].append(time.perf_counter() - started)
         cache[key] = 1
         while len(cache) > _state["cache_max"]:
@@ -238,14 +243,57 @@ def _find_own_wrapper(callable_obj, target=None, max_depth=64):
     return None
 
 
+def _is_pristine_jsonschema_validate(callable_obj):
+    """确认入口仍是 jsonschema 自带的 validate，而非预先安装的第三方包装器。
+
+    缓存命中会跳过被包装函数，因此只有在能够确认底层入口是
+    jsonschema.validators.validate 原函数时才允许首次安装。若第三方插件
+    已经提前包装/替换入口，保守跳过，避免其日志、监控或附加逻辑被缓存命中绕过。
+    """
+    validators_module = getattr(jsonschema, "validators", None)
+    native = getattr(validators_module, "validate", None)
+    if callable_obj is not native:
+        return False
+
+    code = getattr(callable_obj, "__code__", None)
+    module_file = getattr(validators_module, "__file__", None)
+    if code is None or not module_file:
+        return False
+    if getattr(callable_obj, "__module__", None) != "jsonschema.validators":
+        return False
+    if code.co_name != "validate":
+        return False
+
+    try:
+        code_file = os.path.normcase(os.path.realpath(code.co_filename))
+        module_file = os.path.normcase(os.path.realpath(module_file))
+        # 常规安装中两者均为 validators.py。遇到 zipimport/冻结包等无法
+        # 可靠确认来源的环境时宁可不启用缓存，也不冒险覆盖第三方包装器。
+        return code_file == module_file
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _call_native(orig, instance, schema, args, kwargs):
+    """执行 META_SCHEMA 原生校验并统计耗时/失败（不代表缓存 MISS）。"""
+    started = time.perf_counter()
+    try:
+        result = orig(instance, schema, *args, **kwargs)
+    except Exception:
+        _state["failed"] += 1
+        _state["native"].append(time.perf_counter() - started)
+        raise
+    _state["native"].append(time.perf_counter() - started)
+    return result
+
+
 def _apply_patch():
     current = jsonschema.validate
     current_wrapper = _state.get("wrapper")
     wrapper_state = _state.get("wrapper_state")
 
-    # 已有包装器：优先在当前调用链中重新启用，绝不重建，
-    # 也不把它移动到第三方包装器外层。热重载后共享状态仍在，
-    # 这里会直接命中，缓存与计数不受影响。
+    # 已有包装器：优先在当前调用链中原位重新启用，绝不重建，
+    # 也不把缓存层移动到第三方包装器外层。
     if current_wrapper is not None and wrapper_state is not None:
         if current is current_wrapper:
             wrapper_state["enabled"] = True
@@ -257,24 +305,37 @@ def _apply_patch():
             wrapper_state["enabled"] = True
             _state["enabled"] = True
             _state["applied"] = True
-            logger.info("[schema-cache] 在当前调用链中找到本插件补丁，已重新启用")
+            logger.info("[schema-cache] 在当前调用链中找到本插件补丁，已原位重新启用")
             return True
 
-    # 只有共享状态也丢失（例如 jsonschema 被重新导入）时才会走到这里：
-    # 沿链禁用可精确识别的孤儿包装器，本次跳过，交由下一次干净加载安装。
+        # 若入口已经恢复为 jsonschema 原函数，说明本插件的旧包装器已被
+        # 正常移除，可以安全地重新安装。否则入口可能被不暴露 __wrapped__
+        # 的第三方包装器包住/替换；保留该包装器并禁用旧缓存闭包，绝不在外层
+        # 新装缓存，否则命中时会绕过第三方逻辑。
+        if not _is_pristine_jsonschema_validate(current):
+            wrapper_state["enabled"] = False
+            _state["enabled"] = False
+            _state["applied"] = False
+            logger.warning(
+                "[schema-cache] 当前 jsonschema.validate 已被外部包装或替换，"
+                "无法确认本插件包装器位置；已旁路旧缓存并跳过安装，以保护第三方逻辑"
+            )
+            return False
+
+    # 共享状态不存在但旧版包装器仍在可见调用链中：精确识别后旁路，
+    # 本次不重排第三方包装链。升级自 v1.1.1 或更早版本建议完整重启。
     orphan_state = _find_own_wrapper(current)
     if orphan_state is not None:
         orphan_state["enabled"] = False
         _state["enabled"] = False
         _state["applied"] = False
         logger.warning(
-            "[schema-cache] 检测到无人认领的遗留包装器；已安全旁路，"
-            "本次不重排第三方包装链。请完整重启 AstrBot 后重新启用"
+            "[schema-cache] 检测到无人认领的遗留包装器；已安全旁路，本次跳过补丁。"
+            "从 v1.1.1 或更早版本升级时，请完整重启 AstrBot 后再启用"
         )
         return False
 
-    # 若入口仍是本插件旧版本留下的标记函数，但无法通过 code object
-    # 精确识别（例如第三方包装器复制了标记），绝不沿链剥离或重建。
+    # 若入口带有 wraps 复制来的标记，但无法按 code object 识别，不能冒险处理。
     if getattr(current, _MARK, False):
         _state["enabled"] = False
         _state["applied"] = False
@@ -283,7 +344,20 @@ def _apply_patch():
         )
         return False
 
-    # 第一次安装，或入口已恢复到未包装函数：正常安装。
+    # 首次安装必须确认入口是 jsonschema 自带原函数。若第三方插件先于本插件
+    # 包装/替换了入口，缓存命中将跳过它的逻辑，因此宁可不启用缓存。
+    if not _is_pristine_jsonschema_validate(current):
+        if wrapper_state is not None:
+            wrapper_state["enabled"] = False
+        _state["enabled"] = False
+        _state["applied"] = False
+        logger.warning(
+            "[schema-cache] jsonschema.validate 不是可确认的原生入口（可能已被其它插件包装），"
+            "为避免缓存命中绕过第三方逻辑，本次跳过安装"
+        )
+        return False
+
+    # 第一次安装，或入口已恢复到原生函数：正常安装。
     _state["orig"] = current
     if _state.get("cache") is None:
         _state["cache"] = OrderedDict()
@@ -309,13 +383,22 @@ def _self_test():
         "properties": {"__schema_cache_self_test__": {"type": "string"}},
     }
     test_key = None
+    cache = _state["cache"]
+    cache_before = cache.copy()
+    stats_before = {
+        "hits": _state["hits"],
+        "misses": _state["misses"],
+        "failed": _state["failed"],
+        "saved": _state["saved"],
+        "native": tuple(_state["native"]),
+    }
     try:
-        # 清除本测试专用键，确保测试序列从一次 MISS 开始。
+        # 确保本轮自检从一次 MISS 开始；结束时完整恢复缓存与统计快照，
+        # 不留下测试键，也不挤掉真实 LRU 条目或污染平均耗时。
         test_key = _build_key(params)
-        _state["cache"].pop(test_key, None)
+        cache.pop(test_key, None)
         hits_before = _state["hits"]
         misses_before = _state["misses"]
-        saved_before = _state["saved"]
         t0 = time.perf_counter()
         for i in range(3):
             _ToolSchema(
@@ -326,10 +409,6 @@ def _self_test():
         cost_ms = (time.perf_counter() - t0) * 1000
         hit_delta = _state["hits"] - hits_before
         miss_delta = _state["misses"] - misses_before
-        # 自检计数不进总账：回滚，避免每次重载把命中率轻微拉低
-        _state["hits"] = hits_before
-        _state["misses"] = misses_before
-        _state["saved"] = saved_before
         if hit_delta >= 2 and miss_delta >= 1:
             logger.info(
                 "[schema-cache] 自检通过：3 次构造 %.2f ms，MISS +%d，HIT +%d",
@@ -344,12 +423,14 @@ def _self_test():
     except Exception as e:
         logger.error("[schema-cache] 自检失败: %s", e)
     finally:
-        # 自检不往缓存里留测试键
-        if test_key is not None:
-            try:
-                _state["cache"].pop(test_key, None)
-            except Exception:
-                pass
+        cache.clear()
+        cache.update(cache_before)
+        _state["hits"] = stats_before["hits"]
+        _state["misses"] = stats_before["misses"]
+        _state["failed"] = stats_before["failed"]
+        _state["saved"] = stats_before["saved"]
+        _state["native"].clear()
+        _state["native"].extend(stats_before["native"])
 
 
 def _remove_patch():

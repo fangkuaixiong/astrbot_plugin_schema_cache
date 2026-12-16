@@ -16,7 +16,7 @@ function render(d) {
   st.className = "status" + (on ? "" : " off");
 
   $("saved").innerHTML = humanSeconds(d.saved_seconds) +
-    "<small>≈ 已替 AstrBot 省下的单核计算时间</small>";
+    "<small>≈ 按最近原生校验耗时估算</small>";
   $("hits").textContent = (d.hits || 0).toLocaleString();
   $("misses").textContent = (d.misses || 0).toLocaleString();
   $("rate").textContent = (d.hit_rate || 0) + "%";
