@@ -1,9 +1,14 @@
 # -*- coding: utf-8 -*-
-"""ToolSchema 参数校验缓存（可开关）v1.1.3
+"""ToolSchema 参数校验缓存（可开关）v1.1.5
 
 在 jsonschema.validate() 入口做代理，仅缓存已经通过官方 META_SCHEMA
 校验的 JSON 原生参数对象。非 JSON 原生类型不参与缓存，避免不同 Python
 类型被 JSON 序列化成相同内容后发生错误命中。
+
+v1.1.5：
+- 共享 RLock 保护缓存、统计、补丁热重载和自检；原生校验始终在锁外执行。
+- 增加实验功能总开关及五项独立开关，全部默认关闭。
+- 实验功能：同 Schema 并发去重、性能采样、动态缓存容量、高频项保护、诊断日志。
 
 v1.1.3：
 - 首次安装前确认 jsonschema.validate 仍是可识别的原生入口；第三方先行包装时
@@ -20,6 +25,7 @@ import json
 import math
 import os
 import time
+import threading
 from collections import OrderedDict, deque
 
 import jsonschema
@@ -31,7 +37,7 @@ except Exception:  # pragma: no cover
     _WEB_OK = False
 
 _PLUGIN_NAME = "astrbot_plugin_schema_cache"
-_VERSION = "1.1.3"
+_VERSION = "1.1.5"
 _MARK = "_schema_cache_wrapper"
 
 # 共享状态挂在 jsonschema 模块上：插件模块被重新导入（热重载）时，
@@ -41,26 +47,40 @@ _SHARED_ATTR = "_astrbot_schema_cache_shared"
 
 def _get_shared_state():
     state = getattr(jsonschema, _SHARED_ATTR, None)
-    if isinstance(state, dict):
-        return state
-    state = {
-        "applied": False,
-        "enabled": False,
-        "hits": 0,
-        "misses": 0,
-        "failed": 0,
-        "saved": 0.0,
-        "native": deque(maxlen=64),
-        "cache": OrderedDict(),
-        "cache_max": 2048,
-        "orig": None,
-        "wrapper": None,
-        "wrapper_state": None,
-    }
-    try:
-        setattr(jsonschema, _SHARED_ATTR, state)
-    except Exception:  # pragma: no cover
-        pass
+    if not isinstance(state, dict):
+        state = {
+            "applied": False,
+            "enabled": False,
+            "hits": 0,
+            "misses": 0,
+            "failed": 0,
+            "saved": 0.0,
+            "native": deque(maxlen=64),
+            "cache": OrderedDict(),
+            "cache_max": 2048,
+            "orig": None,
+            "wrapper": None,
+            "wrapper_state": None,
+        }
+        try:
+            setattr(jsonschema, _SHARED_ATTR, state)
+        except Exception:  # pragma: no cover
+            pass
+    # 兼容热重载前由 v1.1.3 创建的共享状态。setdefault 保证新旧模块
+    # 最终引用同一把锁，而不是每个插件实例各自创建锁。
+    state.setdefault("lock", threading.RLock())
+    state.setdefault("pending", {})
+    state.setdefault("experimental_enabled", False)
+    state.setdefault("experimental_single_flight", False)
+    state.setdefault("experimental_performance_sampling", False)
+    state.setdefault("experimental_adaptive_cache", False)
+    state.setdefault("experimental_hot_schema_protection", False)
+    state.setdefault("experimental_debug_logging", False)
+    state.setdefault("adaptive_limit", 256)
+    state.setdefault("adaptive_hits", 0)
+    state.setdefault("adaptive_misses", 0)
+    state.setdefault("sample_hits", deque(maxlen=128))
+    state.setdefault("sample_misses", deque(maxlen=128))
     return state
 
 
@@ -134,10 +154,53 @@ def _build_key(instance):
 
 
 def _avg_native_seconds():
-    samples = _state["native"]
-    if not samples:
-        return 0.0
-    return sum(samples) / len(samples)
+    with _state["lock"]:
+        samples = _state["native"]
+        if not samples:
+            return 0.0
+        return sum(samples) / len(samples)
+
+
+def _experimental_on(name):
+    with _state["lock"]:
+        return bool(_state.get("experimental_enabled") and _state.get(name))
+
+
+def _effective_cache_max():
+    with _state["lock"]:
+        if _state.get("experimental_enabled") and _state.get("experimental_adaptive_cache"):
+            return max(64, min(_state["cache_max"], int(_state.get("adaptive_limit", 256))))
+        return _state["cache_max"]
+
+
+def _record_adaptive_lookup(is_hit):
+    """每 128 次缓存查找调整一次有效容量，cache_max 始终是硬上限。"""
+    with _state["lock"]:
+        if not (_state.get("experimental_enabled") and _state.get("experimental_adaptive_cache")):
+            return
+        if is_hit:
+            _state["adaptive_hits"] += 1
+        else:
+            _state["adaptive_misses"] += 1
+        total = _state["adaptive_hits"] + _state["adaptive_misses"]
+        if total < 128:
+            return
+        rate = _state["adaptive_hits"] / total
+        limit = max(64, min(_state["cache_max"], int(_state.get("adaptive_limit", 256))))
+        if rate >= 0.60 and limit < _state["cache_max"]:
+            limit = min(_state["cache_max"], limit + max(64, limit // 4))
+        elif rate < 0.20 and limit > 64:
+            limit = max(64, limit - max(64, limit // 4))
+        _state["adaptive_limit"] = limit
+        _state["adaptive_hits"] = 0
+        _state["adaptive_misses"] = 0
+        cache = _state["cache"]
+        while len(cache) > limit:
+            if _state.get("experimental_hot_schema_protection"):
+                victim = min(cache, key=lambda item: int(cache[item]))
+                cache.pop(victim, None)
+            else:
+                cache.popitem(last=False)
 
 
 def _cfg_get(cfg, key, default=None):
@@ -152,15 +215,15 @@ def _cfg_get(cfg, key, default=None):
 
 
 def _make_wrapper(orig):
-    """创建独立闭包，确保旧包装器被其它插件包住后也能安全旁路。"""
-    wrapper_state = {"enabled": True}
+    """创建独立闭包；共享锁只保护状态，昂贵的原生校验始终在锁外。"""
+    wrapper_state = {"enabled": True, "threadsafe": True}
 
     def fast_validate(instance, schema, *args, **kwargs):
-        if not wrapper_state["enabled"]:
+        with _state["lock"]:
+            wrapper_enabled = wrapper_state["enabled"]
+        if not wrapper_enabled:
             return orig(instance, schema, *args, **kwargs)
 
-        # 其它 schema 原样透传。META_SCHEMA 的非缓存调用仍计入原生耗时与失败数，
-        # 但不计入 MISS，因为它没有参与缓存键查找。
         if schema is not jsonschema.Draft202012Validator.META_SCHEMA:
             return orig(instance, schema, *args, **kwargs)
         if args or kwargs:
@@ -168,43 +231,91 @@ def _make_wrapper(orig):
 
         try:
             key = _build_key(instance)
-        except (TypeError, ValueError, OverflowError, RecursionError):
-            # 非标准对象、循环引用、超深嵌套或无法安全序列化时，
-            # 完整回退原生入口，同时仍统计本次原生耗时和可能的校验失败。
+        except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+            if _experimental_on("experimental_debug_logging"):
+                logger.debug("[schema-cache] 参数不可缓存，回退原生校验：%s", exc)
             return _call_native(orig, instance, schema, args, kwargs)
 
-        cache = _state["cache"]
-        if key in cache:
-            _state["hits"] += 1
-            _state["saved"] += _avg_native_seconds()
-            cache.move_to_end(key)
-            return None
+        single_flight = _experimental_on("experimental_single_flight")
+        sample = _experimental_on("experimental_performance_sampling")
+        wait_event = None
+        owner_event = None
+        while True:
+            hit_started = time.perf_counter() if sample else 0.0
+            with _state["lock"]:
+                cache = _state["cache"]
+                if key in cache:
+                    _state["hits"] += 1
+                    _state["saved"] += _avg_native_seconds()
+                    if _state.get("experimental_enabled") and _state.get("experimental_hot_schema_protection"):
+                        cache[key] = min(int(cache[key]) + 1, 1000000)
+                    cache.move_to_end(key)
+                    _record_adaptive_lookup(True)
+                    if sample:
+                        _state["sample_hits"].append(time.perf_counter() - hit_started)
+                    return None
+
+                pending = _state["pending"]
+                if single_flight and key in pending:
+                    wait_event = pending[key]
+                else:
+                    wait_event = None
+                    if single_flight:
+                        owner_event = threading.Event()
+                        pending[key] = owner_event
+                    _state["misses"] += 1
+                    _record_adaptive_lookup(False)
+                    break
+
+            # 等待者不持锁；完成后重新检查缓存。若 owner 校验失败，则竞争成为新 owner。
+            if wait_event is not None:
+                wait_event.wait()
+                continue
 
         started = time.perf_counter()
         try:
             result = orig(instance, schema, *args, **kwargs)
-        except Exception:
-            # 校验失败单独计数：它同样占用了 CPU，但不属于"未命中"，
-            # 不应拉低命中率；失败结果也绝不写入缓存。
-            _state["failed"] += 1
-            _state["native"].append(time.perf_counter() - started)
+        except BaseException:
+            elapsed = time.perf_counter() - started
+            with _state["lock"]:
+                _state["failed"] += 1
+                _state["native"].append(elapsed)
+                if sample:
+                    _state["sample_misses"].append(elapsed)
+                if owner_event is not None:
+                    _state["pending"].pop(key, None)
+                    owner_event.set()
+            if _experimental_on("experimental_debug_logging"):
+                logger.debug("[schema-cache] 原生缓存校验失败，异常继续向上抛出")
             raise
-        # 只有成功完成的原生校验才记作 MISS；失败次数单独统计，
-        # 因此 hit_rate = hits / (hits + misses) 不会被失败调用稀释。
-        _state["misses"] += 1
-        _state["native"].append(time.perf_counter() - started)
-        cache[key] = 1
-        while len(cache) > _state["cache_max"]:
-            cache.popitem(last=False)
+
+        elapsed = time.perf_counter() - started
+        with _state["lock"]:
+            _state["native"].append(elapsed)
+            if sample:
+                _state["sample_misses"].append(elapsed)
+            cache = _state["cache"]
+            cache[key] = 1
+            cache.move_to_end(key)
+            limit = _effective_cache_max()
+            while len(cache) > limit:
+                if _state.get("experimental_enabled") and _state.get("experimental_hot_schema_protection"):
+                    # 频次最低者优先淘汰；频次相同时 OrderedDict 中更旧者优先。
+                    victim = min(cache, key=lambda item: int(cache[item]))
+                    cache.pop(victim, None)
+                else:
+                    cache.popitem(last=False)
+                if _state.get("experimental_enabled") and _state.get("experimental_debug_logging"):
+                    logger.debug("[schema-cache] 缓存淘汰，当前容量=%d", len(cache))
+            if owner_event is not None:
+                _state["pending"].pop(key, None)
+                owner_event.set()
         return result
 
     fast_validate.__name__ = "_schema_cache_validate_wrapper"
     fast_validate.__doc__ = "可安全停用的 jsonschema.validate 缓存包装器"
     fast_validate.__dict__[_MARK] = True
-    # 便于使用 functools.wraps 的第三方包装器暴露调用链，
-    # 使热重载能够找到并重新启用已有包装器，而不是把缓存层移到外层。
     fast_validate.__wrapped__ = orig
-    # 暴露状态句柄，供"配置关闭时沿 __wrapped__ 链禁用孤儿"使用
     wrapper_state["code"] = fast_validate.__code__
     fast_validate._schema_cache_wrapper_state = wrapper_state
     return fast_validate, wrapper_state
@@ -275,22 +386,60 @@ def _is_pristine_jsonschema_validate(callable_obj):
 
 
 def _call_native(orig, instance, schema, args, kwargs):
-    """执行 META_SCHEMA 原生校验并统计耗时/失败（不代表缓存 MISS）。"""
+    """执行原生校验并同步统计；原生校验本身不持共享锁。"""
     started = time.perf_counter()
     try:
         result = orig(instance, schema, *args, **kwargs)
     except Exception:
-        _state["failed"] += 1
-        _state["native"].append(time.perf_counter() - started)
+        elapsed = time.perf_counter() - started
+        with _state["lock"]:
+            _state["failed"] += 1
+            _state["native"].append(elapsed)
+        if _experimental_on("experimental_debug_logging"):
+            logger.debug("[schema-cache] 原生校验失败，已按原行为抛出异常")
         raise
-    _state["native"].append(time.perf_counter() - started)
+    with _state["lock"]:
+        _state["native"].append(time.perf_counter() - started)
     return result
 
 
-def _apply_patch():
+def _apply_patch_unlocked():
     current = jsonschema.validate
     current_wrapper = _state.get("wrapper")
     wrapper_state = _state.get("wrapper_state")
+
+    # v1.1.3 及更早共享状态中的包装器没有并发锁。若它仍是入口本身，
+    # 安全卸下后再安装线程安全包装器；若被第三方包在外层，则只旁路旧缓存
+    # 并跳过重装，绝不把新缓存层移到第三方包装器外侧。
+    if wrapper_state is not None and not wrapper_state.get("threadsafe", False):
+        if current is current_wrapper:
+            wrapper_state["enabled"] = False
+            if _state.get("orig") is not None:
+                jsonschema.validate = _state["orig"]
+                current = jsonschema.validate
+            _state["wrapper"] = None
+            _state["wrapper_state"] = None
+            _state["enabled"] = False
+            _state["applied"] = False
+            current_wrapper = None
+            wrapper_state = None
+            logger.info("[schema-cache] 已安全替换旧版无锁包装器")
+        else:
+            found_old = _find_own_wrapper(current, current_wrapper)
+            if found_old is wrapper_state:
+                wrapper_state["enabled"] = False
+                _state["enabled"] = False
+                _state["applied"] = False
+                logger.warning(
+                    "[schema-cache] 检测到第三方包装器包裹的旧版无锁缓存层；"
+                    "已旁路旧缓存并跳过重装，请完整重启 AstrBot 以恢复安全缓存"
+                )
+                return False
+            # 旧包装器已不在入口调用链，清除陈旧句柄后按当前入口继续判断。
+            _state["wrapper"] = None
+            _state["wrapper_state"] = None
+            current_wrapper = None
+            wrapper_state = None
 
     # 已有包装器：优先在当前调用链中原位重新启用，绝不重建，
     # 也不把缓存层移动到第三方包装器外层。
@@ -374,7 +523,12 @@ def _apply_patch():
     return _state["applied"]
 
 
-def _self_test():
+def _apply_patch():
+    with _state["lock"]:
+        return _apply_patch_unlocked()
+
+
+def _self_test_unlocked():
     if _ToolSchema is None or not _state["enabled"]:
         return
 
@@ -391,6 +545,11 @@ def _self_test():
         "failed": _state["failed"],
         "saved": _state["saved"],
         "native": tuple(_state["native"]),
+        "adaptive_hits": _state.get("adaptive_hits", 0),
+        "adaptive_misses": _state.get("adaptive_misses", 0),
+        "adaptive_limit": _state.get("adaptive_limit", _state["cache_max"]),
+        "sample_hits": tuple(_state.get("sample_hits", ())),
+        "sample_misses": tuple(_state.get("sample_misses", ())),
     }
     try:
         # 确保本轮自检从一次 MISS 开始；结束时完整恢复缓存与统计快照，
@@ -431,9 +590,22 @@ def _self_test():
         _state["saved"] = stats_before["saved"]
         _state["native"].clear()
         _state["native"].extend(stats_before["native"])
+        _state["adaptive_hits"] = stats_before["adaptive_hits"]
+        _state["adaptive_misses"] = stats_before["adaptive_misses"]
+        _state["adaptive_limit"] = stats_before["adaptive_limit"]
+        _state["sample_hits"].clear()
+        _state["sample_hits"].extend(stats_before["sample_hits"])
+        _state["sample_misses"].clear()
+        _state["sample_misses"].extend(stats_before["sample_misses"])
 
 
-def _remove_patch():
+def _self_test():
+    # 同步自检整体持共享 RLock；自检中的包装器调用可重入，真实请求不会被快照恢复覆盖。
+    with _state["lock"]:
+        return _self_test_unlocked()
+
+
+def _remove_patch_unlocked():
     if not _state["applied"]:
         return
     try:
@@ -454,12 +626,17 @@ def _remove_patch():
         logger.error("[schema-cache] 停用补丁失败: %s", e)
 
 
+def _remove_patch():
+    with _state["lock"]:
+        return _remove_patch_unlocked()
+
+
 if _API_OK:
 
     @register(
         _PLUGIN_NAME,
         "fk",
-        "缓存已通过校验的工具参数组合，省掉 AstrBot 每轮重复做 JSON Schema 校验的主线程 CPU 开销。机器越弱、装的插件越多，收益越明显；高配设备通常感觉不到速度变化，但能减少无谓占用，高并发时更稳。插件不改动 AstrBot 核心文件，可在配置里随时开关；如果 AstrBot 更新导致插件失效，会继续跟进适配。有问题欢迎到 GitHub 反馈。",
+        "缓存已通过校验的工具参数组合，省掉 AstrBot 每轮重复做 JSON Schema 校验的主线程 CPU 开销。机器越弱、装的插件越多，收益越明显；高配设备通常感觉不到速度变化，但能减少无谓占用，高并发时更稳。插件不改动 AstrBot 核心文件，可在配置里随时开关；另有默认关闭的实验功能总开关与五项独立实验功能。如果 AstrBot 更新导致插件失效，会继续跟进适配。有问题欢迎到 GitHub 反馈。",
         _VERSION,
     )
     class SchemaCachePlugin(Star):
@@ -483,73 +660,113 @@ if _API_OK:
                     logger.warning("[schema-cache] 注册统计页面接口失败: %s", exc)
 
         async def page_stats(self):
-            """返回缓存实时统计，供独立插件页面展示。"""
-            hits = _state["hits"]
-            misses = _state["misses"]
-            failed = _state["failed"]
+            """返回缓存实时统计；锁内仅复制快照，JSON 在锁外构造。"""
+            with _state["lock"]:
+                hits = int(_state["hits"])
+                misses = int(_state["misses"])
+                failed = int(_state["failed"])
+                size = len(_state["cache"])
+                applied = bool(_state["applied"])
+                enabled = bool(_state["enabled"])
+                cache_max = int(_state["cache_max"])
+                saved = float(_state["saved"])
+                native = tuple(_state["native"])
+                sampling_on = bool(_state.get("experimental_enabled") and _state.get("experimental_performance_sampling"))
+                sample_hits = tuple(_state["sample_hits"]) if sampling_on else ()
+                sample_misses = tuple(_state["sample_misses"]) if sampling_on else ()
+                adaptive_limit = int(_state.get("adaptive_limit", cache_max))
+                adaptive_on = bool(_state.get("experimental_enabled") and _state.get("experimental_adaptive_cache"))
+                experimental_on = bool(_state.get("experimental_enabled"))
             total = hits + misses
-            cache = _state["cache"]
             return json_response({
-                "applied": bool(_state["applied"]),
-                "enabled": bool(_state["enabled"]),
+                "applied": applied,
+                "enabled": enabled,
                 "hits": hits,
                 "misses": misses,
                 "failed": failed,
                 "total": total,
                 "hit_rate": round(hits / total * 100, 2) if total else 0,
-                "cache_size": len(cache) if cache is not None else 0,
-                "cache_max": _state["cache_max"],
-                "avg_native_ms": round(_avg_native_seconds() * 1000, 2),
-                "saved_seconds": round(_state["saved"], 1),
+                "cache_size": size,
+                "cache_max": cache_max,
+                "effective_cache_max": adaptive_limit if adaptive_on else cache_max,
+                "avg_native_ms": round((sum(native) / len(native) * 1000), 2) if native else 0,
+                "saved_seconds": round(saved, 1),
+                "experimental_enabled": experimental_on,
+                "sampling": {
+                    "enabled": sampling_on,
+                    "hit_samples": len(sample_hits),
+                    "miss_samples": len(sample_misses),
+                    "avg_hit_us": round(sum(sample_hits) / len(sample_hits) * 1000000, 2) if sample_hits else 0,
+                    "avg_miss_ms": round(sum(sample_misses) / len(sample_misses) * 1000, 2) if sample_misses else 0,
+                },
                 "version": _VERSION,
             })
 
         async def initialize(self):
-            # 从插件配置读取参数（保存后 AstrBot 会热重载插件）
             cfg = getattr(self, "config", None)
             raw_max = _cfg_get(cfg, "cache_max", 2048)
             try:
                 if isinstance(raw_max, bool):
                     raise ValueError("cache_max 不能是布尔值")
-                _state["cache_max"] = max(64, min(65536, int(raw_max)))
+                cache_max = max(64, min(65536, int(raw_max)))
             except (TypeError, ValueError, OverflowError):
-                _state["cache_max"] = 2048
+                cache_max = 2048
 
-            # enabled 总开关：关闭时不接管校验入口，等同于只停缓存不停插件
-            enabled = _cfg_get(cfg, "enabled", True)
-            if enabled is None:
-                enabled = True
-            if isinstance(enabled, str):
-                enabled = enabled.strip().lower() not in ("false", "0", "off", "no", "")
-            logger.info(
-                "[schema-cache] 读取配置：enabled=%s，cache_max=%d（配置来源：%s）",
-                enabled, _state["cache_max"],
-                "插件配置" if cfg is not None else "无（使用默认值）",
-            )
-            if isinstance(enabled, bool) and not enabled:
-                _remove_patch()
-                # 崩溃重载后共享状态可能丢失但孤儿 wrapper 仍 enabled：
-                # 只要入口带本插件标记，就沿链找到它的 wrapper_state 强制禁用。
-                # 只禁用能通过 code object 精确识别的本插件包装器，
-                # 不误伤 wraps 复制了属性的第三方函数。
-                orphan_state = _find_own_wrapper(jsonschema.validate)
-                if orphan_state is not None:
-                    orphan_state["enabled"] = False
-                logger.info("[schema-cache] 已在配置中关闭缓存，校验入口保持原生")
-                return
+            def as_bool(key, default=False):
+                value = _cfg_get(cfg, key, default)
+                if isinstance(value, str):
+                    return value.strip().lower() not in ("false", "0", "off", "no", "")
+                return bool(value)
 
-            # 配置热重载时立即按新上限收缩已有缓存。
-            cache = _state.get("cache")
-            if cache is not None:
-                while len(cache) > _state["cache_max"]:
-                    cache.popitem(last=False)
+            enabled = as_bool("enabled", True)
+            experimental_enabled = as_bool("experimental_enabled", False)
+            exp_values = {
+                "experimental_single_flight": as_bool("experimental_single_flight", False),
+                "experimental_performance_sampling": as_bool("experimental_performance_sampling", False),
+                "experimental_adaptive_cache": as_bool("experimental_adaptive_cache", False),
+                "experimental_hot_schema_protection": as_bool("experimental_hot_schema_protection", False),
+                "experimental_debug_logging": as_bool("experimental_debug_logging", False),
+            }
+            with _state["lock"]:
+                adaptive_was_enabled = bool(_state.get("experimental_enabled") and _state.get("experimental_adaptive_cache"))
+                _state["cache_max"] = cache_max
+                _state["experimental_enabled"] = experimental_enabled
+                for key, value in exp_values.items():
+                    _state[key] = bool(experimental_enabled and value)
+                if not _state.get("experimental_adaptive_cache"):
+                    _state["adaptive_limit"] = cache_max
+                elif not adaptive_was_enabled:
+                    _state["adaptive_limit"] = min(256, cache_max)
+                else:
+                    _state["adaptive_limit"] = max(64, min(cache_max, int(_state.get("adaptive_limit", 256))))
+                _state["adaptive_hits"] = 0
+                _state["adaptive_misses"] = 0
+                cache = _state.get("cache")
+                limit = _effective_cache_max()
+                while cache is not None and len(cache) > limit:
+                    if _state.get("experimental_hot_schema_protection"):
+                        victim = min(cache, key=lambda item: int(cache[item]))
+                        cache.pop(victim, None)
+                    else:
+                        cache.popitem(last=False)
+                logger.info(
+                    "[schema-cache] 读取配置：enabled=%s，cache_max=%d，实验总开关=%s，实验功能=%s",
+                    enabled, cache_max, experimental_enabled,
+                    [key for key, value in exp_values.items() if experimental_enabled and value],
+                )
+                if not enabled:
+                    _remove_patch()
+                    orphan_state = _find_own_wrapper(jsonschema.validate)
+                    if orphan_state is not None:
+                        orphan_state["enabled"] = False
+                    logger.info("[schema-cache] 已在配置中关闭缓存，校验入口保持原生")
+                    return
+                applied = _apply_patch()
 
-            if _apply_patch():
-                # 自检挪出启动关键路径：延迟几秒执行，避免低配机首跑 miss 阻塞启动
+            if applied:
                 async def _delayed_self_test():
                     await asyncio.sleep(3)
                     _self_test()
-                # 持有强引用，避免事件循环只存弱引用时任务被提前 GC
                 self._selftest_task = asyncio.create_task(_delayed_self_test())
 
         async def terminate(self):
