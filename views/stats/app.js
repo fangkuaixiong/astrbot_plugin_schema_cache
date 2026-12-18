@@ -25,6 +25,11 @@ function render(d) {
     (d.cache_max || 0).toLocaleString();
   $("native").textContent = (d.avg_native_ms || 0) + " ms";
   $("failed").textContent = (d.failed || 0).toLocaleString();
+  const sf = d.single_flight || {};
+  $("pending").textContent = (sf.pending || 0).toLocaleString() + " / " +
+    (sf.pending_max || 0).toLocaleString();
+  $("singleflight").textContent = (sf.timeouts || 0).toLocaleString() + " / " +
+    (sf.bypassed || 0).toLocaleString();
   $("foot").textContent =
     `版本 ${d.version} · 累计校验 ${(d.total || 0).toLocaleString()} 次 · ` +
     `命中率 = 命中 / (命中 + 未命中)，校验失败单独统计 · 数据为运行期实时统计`;
