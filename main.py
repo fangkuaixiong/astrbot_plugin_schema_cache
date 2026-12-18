@@ -1,9 +1,16 @@
 # -*- coding: utf-8 -*-
-"""ToolSchema 参数校验缓存（可开关）v1.1.7
+"""ToolSchema 参数校验缓存（可开关）v1.1.8-measure
 
 在 jsonschema.validate() 入口做代理，仅缓存已经通过官方 META_SCHEMA
 校验的 JSON 原生参数对象。非 JSON 原生类型不参与缓存，避免不同 Python
 类型被 JSON 序列化成相同内容后发生错误命中。
+
+v1.1.8-measure：
+- 测量计数器统一使用共享 RLock 保护，诊断关闭时保留无锁快速旁路。
+- 热门哈希前缀改为最多 512 项的有界 LRU；前缀次数明确为采样命中数。
+- 一次性 Schema 改为缓存键级真实命中跟踪，只统计诊断开启后新写入并跟踪到淘汰的条目。
+- 淘汰与原生回退计数改为诊断开启期间的实际计数；自检恢复测量快照。
+- 统计页面新增性能测量诊断展示。
 
 v1.1.7：
 - 高频保护最小堆采用与频率桶数量挂钩的紧凑阈值，及时清理陈旧项。
@@ -47,7 +54,7 @@ except Exception:  # pragma: no cover
     _WEB_OK = False
 
 _PLUGIN_NAME = "astrbot_plugin_schema_cache"
-_VERSION = "1.1.7"
+_VERSION = "1.1.8-measure"
 _MARK = "_schema_cache_wrapper"
 _SINGLE_FLIGHT_WAIT_TIMEOUT = 5.0
 _SINGLE_FLIGHT_PENDING_MAX = 1024
@@ -100,6 +107,22 @@ def _get_shared_state():
     state.setdefault("adaptive_misses", 0)
     state.setdefault("sample_hits", deque(maxlen=128))
     state.setdefault("sample_misses", deque(maxlen=128))
+    # v1.1.8-measure 诊断字段；仅诊断开启时使用，默认不影响热路径。
+    state.setdefault("measure_enabled", False)
+    state.setdefault("measure_sample", 1000)
+    state.setdefault("measure_seq", 0)
+    state.setdefault("measure_key", {"count": 0, "sum": 0.0, "max": 0.0})
+    state.setdefault("measure_lock", {"wait_count": 0, "wait_sum": 0.0, "wait_max": 0.0,
+                                      "hold_count": 0, "hold_sum": 0.0, "hold_max": 0.0})
+    state.setdefault("measure_evicted", 0)
+    state.setdefault("measure_fallback", 0)
+    state.setdefault("measure_once", 0)
+    state.setdefault("measure_hits_by_prefix", OrderedDict())
+    if not isinstance(state.get("measure_hits_by_prefix"), OrderedDict):
+        state["measure_hits_by_prefix"] = OrderedDict(state.get("measure_hits_by_prefix", {}))
+    state.setdefault("measure_prefix_max", 512)
+    # 仅跟踪诊断开启后新写入缓存的条目；值为诊断开启期间观察到的真实命中数。
+    state.setdefault("measure_tracked_hits", {})
     return state
 
 
@@ -332,11 +355,15 @@ def _evict_one_unlocked(cache):
             victim, _ = bucket.popitem(last=False)
             cache.pop(victim, None)
             _state["hot_key_freq"].pop(victim, None)
+            if _state.get("measure_enabled"):
+                _measure_track_evict_unlocked(victim)
             if not bucket:
                 buckets.pop(freq, None)
             _compact_hot_heap_unlocked()
             return victim
     victim, _ = cache.popitem(last=False)
+    if _state.get("measure_enabled"):
+        _measure_track_evict_unlocked(victim)
     _remove_hot_key_unlocked(victim)
     return victim
 
@@ -382,6 +409,94 @@ def _cfg_get(cfg, key, default=None):
     return default if value is None else value
 
 
+def _measure_active():
+    """按请求序号采样；诊断关闭时保留无锁快速旁路。"""
+    if not _state.get("measure_enabled"):
+        return False
+    with _state["lock"]:
+        if not _state.get("measure_enabled"):
+            return False
+        seq = int(_state.get("measure_seq", 0)) + 1
+        _state["measure_seq"] = seq
+        return seq % max(1, int(_state.get("measure_sample", 1000))) == 0
+
+
+def _measure_record_key(elapsed):
+    # 计时在锁外完成，只在这里短暂锁定更新聚合值。
+    with _state["lock"]:
+        if not _state.get("measure_enabled"):
+            return
+        m = _state["measure_key"]
+        m["count"] += 1
+        m["sum"] += elapsed
+        if elapsed > m["max"]:
+            m["max"] = elapsed
+
+
+def _measure_record_lock(wait, hold):
+    # 调用点可能已经持有 RLock；重入不会改变缓存临界区语义。
+    with _state["lock"]:
+        if not _state.get("measure_enabled"):
+            return
+        m = _state["measure_lock"]
+        if wait:
+            m["wait_count"] += 1
+            m["wait_sum"] += wait
+            if wait > m["wait_max"]:
+                m["wait_max"] = wait
+        if hold:
+            m["hold_count"] += 1
+            m["hold_sum"] += hold
+            if hold > m["hold_max"]:
+                m["hold_max"] = hold
+
+
+def _measure_record_hit(key):
+    """记录采样命中前缀；OrderedDict 硬限制内存，计数代表采样命中。"""
+    with _state["lock"]:
+        if not _state.get("measure_enabled"):
+            return
+        prefixes = _state["measure_hits_by_prefix"]
+        p = key[:12]
+        prefixes[p] = prefixes.get(p, 0) + 1
+        prefixes.move_to_end(p)
+        limit = max(32, int(_state.get("measure_prefix_max", 512)))
+        while len(prefixes) > limit:
+            prefixes.popitem(last=False)
+
+
+def _measure_track_insert_unlocked(key):
+    """记录诊断开启后新进入缓存的 Schema；调用方必须持有共享锁。"""
+    if _state.get("measure_enabled"):
+        tracked = _state["measure_tracked_hits"]
+        tracked[key] = 0
+
+
+def _measure_track_hit_unlocked(key):
+    """仅对测量期间新建的跟踪项累计真实命中次数。"""
+    if _state.get("measure_enabled"):
+        tracked = _state["measure_tracked_hits"]
+        if key in tracked:
+            tracked[key] += 1
+
+
+def _measure_track_evict_unlocked(key):
+    """淘汰计数为真实总量；一次性项仅统计测量期间完整跟踪的条目。"""
+    if not _state.get("measure_enabled"):
+        return
+    _state["measure_evicted"] = _state.get("measure_evicted", 0) + 1
+    tracked = _state["measure_tracked_hits"]
+    hits = tracked.pop(key, None)
+    if hits == 0:
+        _state["measure_once"] = _state.get("measure_once", 0) + 1
+
+
+def _measure_record_fallback():
+    with _state["lock"]:
+        if _state.get("measure_enabled"):
+            _state["measure_fallback"] = _state.get("measure_fallback", 0) + 1
+
+
 def _make_wrapper(orig):
     """创建独立闭包；共享锁只保护状态，昂贵的原生校验始终在锁外。"""
     wrapper_state = {"enabled": True, "threadsafe": True, "version": _VERSION}
@@ -395,14 +510,24 @@ def _make_wrapper(orig):
         if schema is not jsonschema.Draft202012Validator.META_SCHEMA:
             return orig(instance, schema, *args, **kwargs)
         if args or kwargs:
+            if _state.get("measure_enabled"):
+                _measure_record_fallback()
             return _call_native(orig, instance, schema, args, kwargs)
 
+        measure_this = _measure_active()
+        key_t0 = time.perf_counter() if measure_this else 0.0
         try:
             key = _build_key(instance)
         except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+            if measure_this:
+                _measure_record_key(time.perf_counter() - key_t0)
+            if _state.get("measure_enabled"):
+                _measure_record_fallback()
             if _experimental_on("experimental_debug_logging"):
                 logger.debug("[schema-cache] 参数不可缓存，回退原生校验：%s", exc)
             return _call_native(orig, instance, schema, args, kwargs)
+        if measure_this:
+            _measure_record_key(time.perf_counter() - key_t0)
 
         single_flight = _experimental_on("experimental_single_flight")
         sample = _experimental_on("experimental_performance_sampling")
@@ -411,11 +536,17 @@ def _make_wrapper(orig):
         pending_full = False
         while True:
             hit_started = time.perf_counter() if sample else 0.0
+            lock_wait_t0 = time.perf_counter() if measure_this else 0.0
             with _state["lock"]:
+                if measure_this:
+                    _measure_record_lock(time.perf_counter() - lock_wait_t0, 0.0)
+                    lock_hold_t0 = time.perf_counter()
                 cache = _state["cache"]
                 if key in cache:
                     # 已进入共享锁，全部用 unlocked 变体，避免重复加解锁。
                     _state["hits"] += 1
+                    if _state.get("measure_enabled"):
+                        _measure_track_hit_unlocked(key)
                     _state["saved"] += _avg_native_seconds_unlocked()
                     if _experimental_on_unlocked("experimental_hot_schema_protection"):
                         _record_hot_hit_unlocked(cache, key)
@@ -423,6 +554,9 @@ def _make_wrapper(orig):
                     _record_adaptive_lookup_unlocked(True)
                     if sample:
                         _state["sample_hits"].append(time.perf_counter() - hit_started)
+                    if measure_this:
+                        _measure_record_hit(key)
+                        _measure_record_lock(0.0, time.perf_counter() - lock_hold_t0)
                     return None
 
                 pending = _state["pending"]
@@ -435,6 +569,8 @@ def _make_wrapper(orig):
                     _state["single_flight_bypassed"] += 1
                     _record_adaptive_lookup(False)
                     pending_full = True
+                    if measure_this:
+                        _measure_record_lock(0.0, time.perf_counter() - lock_hold_t0)
                     break
                 else:
                     wait_event = None
@@ -444,6 +580,8 @@ def _make_wrapper(orig):
                         pending[key] = owner_event
                     _state["misses"] += 1
                     _record_adaptive_lookup(False)
+                    if measure_this:
+                        _measure_record_lock(0.0, time.perf_counter() - lock_hold_t0)
                     break
 
             # 等待者不持锁；超时后仅当 pending 仍指向自己等待的 Event 时才接管。
@@ -466,6 +604,8 @@ def _make_wrapper(orig):
                 break
 
         if pending_full:
+            if _state.get("measure_enabled"):
+                _measure_record_fallback()
             return _call_native(orig, instance, schema, args, kwargs, sample=sample)
 
         started = time.perf_counter()
@@ -494,6 +634,8 @@ def _make_wrapper(orig):
                         _insert_hot_key_unlocked(cache, key, 1)
                     else:
                         cache[key] = 1
+                    if _state.get("measure_enabled"):
+                        _measure_track_insert_unlocked(key)
                     cache.move_to_end(key)
                     limit = _effective_cache_max()
                     while len(cache) > limit:
@@ -791,6 +933,14 @@ def _self_test_unlocked():
         "sample_misses": tuple(_state.get("sample_misses", ())),
         "single_flight_timeouts": _state.get("single_flight_timeouts", 0),
         "single_flight_bypassed": _state.get("single_flight_bypassed", 0),
+        "measure_key": dict(_state.get("measure_key", {})),
+        "measure_lock": dict(_state.get("measure_lock", {})),
+        "measure_evicted": _state.get("measure_evicted", 0),
+        "measure_fallback": _state.get("measure_fallback", 0),
+        "measure_once": _state.get("measure_once", 0),
+        "measure_hits_by_prefix": OrderedDict(_state.get("measure_hits_by_prefix", {})),
+        "measure_tracked_hits": dict(_state.get("measure_tracked_hits", {})),
+        "measure_seq": _state.get("measure_seq", 0),
     }
     try:
         # 确保本轮自检从一次 MISS 开始；结束时完整恢复缓存与统计快照，
@@ -841,6 +991,14 @@ def _self_test_unlocked():
         _state["sample_misses"].extend(stats_before["sample_misses"])
         _state["single_flight_timeouts"] = stats_before["single_flight_timeouts"]
         _state["single_flight_bypassed"] = stats_before["single_flight_bypassed"]
+        _state["measure_key"] = stats_before["measure_key"]
+        _state["measure_lock"] = stats_before["measure_lock"]
+        _state["measure_evicted"] = stats_before["measure_evicted"]
+        _state["measure_fallback"] = stats_before["measure_fallback"]
+        _state["measure_once"] = stats_before["measure_once"]
+        _state["measure_hits_by_prefix"] = stats_before["measure_hits_by_prefix"]
+        _state["measure_tracked_hits"] = stats_before["measure_tracked_hits"]
+        _state["measure_seq"] = stats_before["measure_seq"]
         if _experimental_on_unlocked("experimental_hot_schema_protection"):
             _rebuild_hot_index_unlocked()
 
@@ -882,7 +1040,7 @@ if _API_OK:
     @register(
         _PLUGIN_NAME,
         "fk",
-        "缓存已通过校验的工具参数组合，省掉 AstrBot 每轮重复做 JSON Schema 校验的主线程 CPU 开销。机器越弱、装的插件越多，收益越明显；高配设备通常感觉不到速度变化，但能减少无谓占用，高并发时更稳。插件不改动 AstrBot 核心文件，可在配置里随时开关；另有默认关闭的实验功能总开关与五项独立实验功能。如果 AstrBot 更新导致插件失效，会继续跟进适配。有问题欢迎到 GitHub 反馈。",
+        "让您的陪伴角色（您最喜爱的虚拟人物）回复消息尽量更加流畅、迅速！",
         _VERSION,
     )
     class SchemaCachePlugin(Star):
@@ -927,6 +1085,15 @@ if _API_OK:
                 pending_max = int(_state.get("pending_max", _SINGLE_FLIGHT_PENDING_MAX))
                 single_flight_timeouts = int(_state.get("single_flight_timeouts", 0))
                 single_flight_bypassed = int(_state.get("single_flight_bypassed", 0))
+                measure_on = bool(_state.get("measure_enabled"))
+                key_m = dict(_state.get("measure_key", {})) if measure_on else {}
+                lock_m = dict(_state.get("measure_lock", {})) if measure_on else {}
+                evicted_m = int(_state.get("measure_evicted", 0)) if measure_on else 0
+                fallback_m = int(_state.get("measure_fallback", 0)) if measure_on else 0
+                once_m = int(_state.get("measure_once", 0)) if measure_on else 0
+                top_m = sorted(_state.get("measure_hits_by_prefix", {}).items(), key=lambda kv: -kv[1])[:10] if measure_on else []
+                hot_buckets_n = len(_state.get("hot_buckets", {}))
+                hot_heap_n = len(_state.get("hot_freq_heap", []))
             total = hits + misses
             return json_response({
                 "applied": applied,
@@ -956,6 +1123,31 @@ if _API_OK:
                     "avg_miss_ms": round(sum(sample_misses) / len(sample_misses) * 1000, 2) if sample_misses else 0,
                 },
                 "version": _VERSION,
+                "measure": {
+                    "enabled": measure_on,
+                    "sample_every": int(_state.get("measure_sample", 1000)),
+                    "key": {
+                        "count": key_m.get("count", 0),
+                        "avg_us": round(key_m.get("sum", 0.0) / key_m["count"] * 1e6, 2) if key_m.get("count") else 0,
+                        "max_us": round(key_m.get("max", 0.0) * 1e6, 2),
+                    },
+                    "lock": {
+                        "wait_avg_us": round(lock_m.get("wait_sum", 0.0) / lock_m["wait_count"] * 1e6, 2) if lock_m.get("wait_count") else 0,
+                        "wait_max_us": round(lock_m.get("wait_max", 0.0) * 1e6, 2),
+                        "hold_avg_us": round(lock_m.get("hold_sum", 0.0) / lock_m["hold_count"] * 1e6, 2) if lock_m.get("hold_count") else 0,
+                        "hold_max_us": round(lock_m.get("hold_max", 0.0) * 1e6, 2),
+                    },
+                    "evicted": evicted_m,
+                    "fallback": fallback_m,
+                    "once_schema_evicted": once_m,
+                    "once_schema_scope": "测量开启后新写入缓存且全程跟踪的条目；未跟踪的历史缓存项不计入",
+                    "prefix_sampled_hits": True,
+                    "prefix_limit": int(_state.get("measure_prefix_max", 512)),
+                    "tracked_schema_count": len(_state.get("measure_tracked_hits", {})) if measure_on else 0,
+                    "hot_buckets": hot_buckets_n,
+                    "hot_heap": hot_heap_n,
+                    "top_prefixes": [{"prefix": p, "hits": n} for p, n in top_m],
+                },
             })
 
         async def initialize(self):
@@ -976,6 +1168,11 @@ if _API_OK:
 
             enabled = as_bool("enabled", True)
             experimental_enabled = as_bool("experimental_enabled", False)
+            measure_enabled = as_bool("measure_enabled", False) and not experimental_enabled
+            try:
+                measure_sample = max(1, min(100000, int(_cfg_get(cfg, "measure_sample", 1000))))
+            except (TypeError, ValueError, OverflowError):
+                measure_sample = 1000
             exp_values = {
                 "experimental_single_flight": as_bool("experimental_single_flight", False),
                 "experimental_performance_sampling": as_bool("experimental_performance_sampling", False),
@@ -987,6 +1184,14 @@ if _API_OK:
                 adaptive_was_enabled = bool(_state.get("experimental_enabled") and _state.get("experimental_adaptive_cache"))
                 _state["cache_max"] = cache_max
                 _state["experimental_enabled"] = experimental_enabled
+                was_measure_enabled = bool(_state.get("measure_enabled"))
+                _state["measure_enabled"] = measure_enabled
+                _state["measure_sample"] = measure_sample
+                if not measure_enabled:
+                    _state["measure_tracked_hits"].clear()
+                elif not was_measure_enabled:
+                    # 开始新一轮精确跟踪；已有缓存条目不冒充完整跟踪样本。
+                    _state["measure_tracked_hits"].clear()
                 for key, value in exp_values.items():
                     _state[key] = bool(experimental_enabled and value)
                 if not _state.get("experimental_adaptive_cache"):
@@ -1009,9 +1214,10 @@ if _API_OK:
                 while cache is not None and len(cache) > limit:
                     _evict_one_unlocked(cache)
                 logger.info(
-                    "[schema-cache] 读取配置：enabled=%s，cache_max=%d，实验总开关=%s，实验功能=%s",
+                    "[schema-cache] 读取配置：enabled=%s，cache_max=%d，实验总开关=%s，实验功能=%s，诊断=%s(1/%d)",
                     enabled, cache_max, experimental_enabled,
                     [key for key, value in exp_values.items() if experimental_enabled and value],
+                    measure_enabled, measure_sample,
                 )
                 if not enabled:
                     _remove_patch()
