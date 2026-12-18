@@ -1,9 +1,14 @@
 # -*- coding: utf-8 -*-
-"""ToolSchema 参数校验缓存（可开关）v1.1.5
+"""ToolSchema 参数校验缓存（可开关）v1.1.6
 
 在 jsonschema.validate() 入口做代理，仅缓存已经通过官方 META_SCHEMA
 校验的 JSON 原生参数对象。非 JSON 原生类型不参与缓存，避免不同 Python
 类型被 JSON 序列化成相同内容后发生错误命中。
+
+v1.1.6：
+- Single-Flight 等待增加 5 秒超时；等待者超时后仅在 Event 身份仍匹配时原子接管 owner。
+- owner 使用 finally 清理 pending 并唤醒等待者；pending 最多登记 1024 个不同缓存键，满载时回退原生校验。
+- 高频 Schema 保护改用频率桶与最小频率堆，避免每次淘汰全量扫描；诊断日志移到共享锁外。
 
 v1.1.5：
 - 共享 RLock 保护缓存、统计、补丁热重载和自检；原生校验始终在锁外执行。
@@ -21,6 +26,7 @@ v1.1.3：
 
 import asyncio
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -37,8 +43,10 @@ except Exception:  # pragma: no cover
     _WEB_OK = False
 
 _PLUGIN_NAME = "astrbot_plugin_schema_cache"
-_VERSION = "1.1.5"
+_VERSION = "1.1.6"
 _MARK = "_schema_cache_wrapper"
+_SINGLE_FLIGHT_WAIT_TIMEOUT = 5.0
+_SINGLE_FLIGHT_PENDING_MAX = 1024
 
 # 共享状态挂在 jsonschema 模块上：插件模块被重新导入（热重载）时，
 # 新旧实例拿到的是同一个 dict，缓存、计数和包装器句柄都不会丢。
@@ -70,6 +78,13 @@ def _get_shared_state():
     # 最终引用同一把锁，而不是每个插件实例各自创建锁。
     state.setdefault("lock", threading.RLock())
     state.setdefault("pending", {})
+    state.setdefault("pending_max", _SINGLE_FLIGHT_PENDING_MAX)
+    state.setdefault("single_flight_timeouts", 0)
+    state.setdefault("single_flight_bypassed", 0)
+    state.setdefault("hot_buckets", {})
+    state.setdefault("hot_freq_heap", [])
+    state.setdefault("hot_freq_set", set())
+    state.setdefault("hot_key_freq", {})
     state.setdefault("experimental_enabled", False)
     state.setdefault("experimental_single_flight", False)
     state.setdefault("experimental_performance_sampling", False)
@@ -173,6 +188,145 @@ def _effective_cache_max():
         return _state["cache_max"]
 
 
+def _rebuild_hot_index_unlocked():
+    """按当前 LRU 顺序重建频率桶；只在启用高频保护或索引缺失时调用。"""
+    buckets = {}
+    freq_heap = []
+    freq_set = set()
+    key_freq = {}
+    cache = _state["cache"]
+    for key, raw_freq in cache.items():
+        try:
+            freq = max(1, int(raw_freq))
+        except (TypeError, ValueError, OverflowError):
+            freq = 1
+            cache[key] = freq
+        bucket = buckets.setdefault(freq, OrderedDict())
+        bucket[key] = None
+        key_freq[key] = freq
+        if freq not in freq_set:
+            heapq.heappush(freq_heap, freq)
+            freq_set.add(freq)
+    _state["hot_buckets"] = buckets
+    _state["hot_freq_heap"] = freq_heap
+    _state["hot_freq_set"] = freq_set
+    _state["hot_key_freq"] = key_freq
+
+
+def _compact_hot_heap_unlocked():
+    """惰性删除造成的堆陈旧项过多时重建，限制长期运行的辅助内存。"""
+    buckets = _state.get("hot_buckets", {})
+    heap = _state.get("hot_freq_heap", [])
+    if len(heap) > max(128, len(buckets) * 4):
+        fresh = list(buckets)
+        heapq.heapify(fresh)
+        _state["hot_freq_heap"] = fresh
+        _state["hot_freq_set"] = set(fresh)
+
+
+def _remove_hot_key_unlocked(key):
+    """从频率索引中 O(1) 平均移除指定键；堆中的旧频率项惰性清理。"""
+    key_freq = _state.get("hot_key_freq")
+    buckets = _state.get("hot_buckets")
+    if not isinstance(key_freq, dict) or not isinstance(buckets, dict):
+        return
+    freq = key_freq.pop(key, None)
+    if freq is None:
+        return
+    bucket = buckets.get(freq)
+    if bucket is not None:
+        bucket.pop(key, None)
+        if not bucket:
+            buckets.pop(freq, None)
+    _compact_hot_heap_unlocked()
+
+
+def _insert_hot_key_unlocked(cache, key, freq=1):
+    """插入/重置缓存项频率，并同步频率索引。"""
+    _remove_hot_key_unlocked(key)
+    freq = max(1, int(freq))
+    cache[key] = freq
+    buckets = _state["hot_buckets"]
+    bucket = buckets.setdefault(freq, OrderedDict())
+    bucket[key] = None
+    _state["hot_key_freq"][key] = freq
+    freq_set = _state["hot_freq_set"]
+    if freq not in freq_set:
+        heapq.heappush(_state["hot_freq_heap"], freq)
+        freq_set.add(freq)
+    _compact_hot_heap_unlocked()
+
+
+def _record_hot_hit_unlocked(cache, key):
+    """O(1) 平均更新频率桶；同频项目按最近命中顺序排列。"""
+    buckets = _state.get("hot_buckets")
+    if not isinstance(buckets, dict):
+        _rebuild_hot_index_unlocked()
+        buckets = _state["hot_buckets"]
+    old_freq = _state.get("hot_key_freq", {}).get(key)
+    if old_freq is None:
+        _rebuild_hot_index_unlocked()
+        buckets = _state["hot_buckets"]
+        old_freq = _state["hot_key_freq"].get(key, 1)
+    try:
+        old_freq = max(1, int(old_freq))
+    except (TypeError, ValueError, OverflowError):
+        old_freq = 1
+    old_bucket = buckets.get(old_freq)
+    if old_bucket is None or key not in old_bucket:
+        _rebuild_hot_index_unlocked()
+        buckets = _state["hot_buckets"]
+        old_bucket = buckets.get(old_freq)
+    if old_bucket is not None:
+        old_bucket.pop(key, None)
+        if not old_bucket:
+            buckets.pop(old_freq, None)
+    new_freq = min(old_freq + 1, 1000000)
+    cache[key] = new_freq
+    _state["hot_key_freq"][key] = new_freq
+    bucket = buckets.setdefault(new_freq, OrderedDict())
+    bucket[key] = None
+    freq_set = _state["hot_freq_set"]
+    if new_freq not in freq_set:
+        heapq.heappush(_state["hot_freq_heap"], new_freq)
+        freq_set.add(new_freq)
+    _compact_hot_heap_unlocked()
+
+
+def _evict_one_unlocked(cache):
+    """按当前策略淘汰一项；高频保护使用频率堆与桶，避免全量扫描。"""
+    if _state.get("experimental_enabled") and _state.get("experimental_hot_schema_protection"):
+        if not isinstance(_state.get("hot_buckets"), dict):
+            _rebuild_hot_index_unlocked()
+        buckets = _state["hot_buckets"]
+        freq_heap = _state["hot_freq_heap"]
+        freq_set = _state["hot_freq_set"]
+        while freq_heap and freq_heap[0] not in buckets:
+            stale = heapq.heappop(freq_heap)
+            freq_set.discard(stale)
+        if not freq_heap:
+            _rebuild_hot_index_unlocked()
+            buckets = _state["hot_buckets"]
+            freq_heap = _state["hot_freq_heap"]
+            freq_set = _state["hot_freq_set"]
+            while freq_heap and freq_heap[0] not in buckets:
+                stale = heapq.heappop(freq_heap)
+                freq_set.discard(stale)
+        if freq_heap:
+            freq = freq_heap[0]
+            bucket = buckets[freq]
+            victim, _ = bucket.popitem(last=False)
+            cache.pop(victim, None)
+            _state["hot_key_freq"].pop(victim, None)
+            if not bucket:
+                buckets.pop(freq, None)
+            _compact_hot_heap_unlocked()
+            return victim
+    victim, _ = cache.popitem(last=False)
+    _remove_hot_key_unlocked(victim)
+    return victim
+
+
 def _record_adaptive_lookup(is_hit):
     """每 128 次缓存查找调整一次有效容量，cache_max 始终是硬上限。"""
     with _state["lock"]:
@@ -196,11 +350,7 @@ def _record_adaptive_lookup(is_hit):
         _state["adaptive_misses"] = 0
         cache = _state["cache"]
         while len(cache) > limit:
-            if _state.get("experimental_hot_schema_protection"):
-                victim = min(cache, key=lambda item: int(cache[item]))
-                cache.pop(victim, None)
-            else:
-                cache.popitem(last=False)
+            _evict_one_unlocked(cache)
 
 
 def _cfg_get(cfg, key, default=None):
@@ -216,7 +366,7 @@ def _cfg_get(cfg, key, default=None):
 
 def _make_wrapper(orig):
     """创建独立闭包；共享锁只保护状态，昂贵的原生校验始终在锁外。"""
-    wrapper_state = {"enabled": True, "threadsafe": True}
+    wrapper_state = {"enabled": True, "threadsafe": True, "version": _VERSION}
 
     def fast_validate(instance, schema, *args, **kwargs):
         with _state["lock"]:
@@ -248,7 +398,7 @@ def _make_wrapper(orig):
                     _state["hits"] += 1
                     _state["saved"] += _avg_native_seconds()
                     if _state.get("experimental_enabled") and _state.get("experimental_hot_schema_protection"):
-                        cache[key] = min(int(cache[key]) + 1, 1000000)
+                        _record_hot_hit_unlocked(cache, key)
                     cache.move_to_end(key)
                     _record_adaptive_lookup(True)
                     if sample:
@@ -258,8 +408,17 @@ def _make_wrapper(orig):
                 pending = _state["pending"]
                 if single_flight and key in pending:
                     wait_event = pending[key]
+                elif single_flight and len(pending) >= int(_state.get("pending_max", 1024)):
+                    # pending 达到软上限时不再登记 owner，直接回退原生校验。
+                    wait_event = None
+                    _state["misses"] += 1
+                    _state["single_flight_bypassed"] += 1
+                    _record_adaptive_lookup(False)
+                    pending_full = True
+                    break
                 else:
                     wait_event = None
+                    pending_full = False
                     if single_flight:
                         owner_event = threading.Event()
                         pending[key] = owner_event
@@ -267,10 +426,27 @@ def _make_wrapper(orig):
                     _record_adaptive_lookup(False)
                     break
 
-            # 等待者不持锁；完成后重新检查缓存。若 owner 校验失败，则竞争成为新 owner。
+            # 等待者不持锁；超时后仅当 pending 仍指向自己等待的 Event 时才接管。
+            # 多个等待者同时超时也只有一个能替换 owner；旧 owner 的 finally
+            # 会因 Event 身份不匹配而保留新 owner 记录，避免误删新任务。
             if wait_event is not None:
-                wait_event.wait()
-                continue
+                if wait_event.wait(timeout=_SINGLE_FLIGHT_WAIT_TIMEOUT):
+                    continue
+                with _state["lock"]:
+                    if key in _state["cache"]:
+                        continue
+                    if _state["pending"].get(key) is not wait_event:
+                        continue
+                    owner_event = threading.Event()
+                    _state["pending"][key] = owner_event
+                    pending_full = False
+                    _state["single_flight_timeouts"] += 1
+                    _state["misses"] += 1
+                    _record_adaptive_lookup(False)
+                break
+
+        if pending_full:
+            return _call_native(orig, instance, schema, args, kwargs, sample=sample)
 
         started = time.perf_counter()
         try:
@@ -282,35 +458,41 @@ def _make_wrapper(orig):
                 _state["native"].append(elapsed)
                 if sample:
                     _state["sample_misses"].append(elapsed)
-                if owner_event is not None:
-                    _state["pending"].pop(key, None)
-                    owner_event.set()
             if _experimental_on("experimental_debug_logging"):
                 logger.debug("[schema-cache] 原生缓存校验失败，异常继续向上抛出")
             raise
-
-        elapsed = time.perf_counter() - started
-        with _state["lock"]:
-            _state["native"].append(elapsed)
-            if sample:
-                _state["sample_misses"].append(elapsed)
-            cache = _state["cache"]
-            cache[key] = 1
-            cache.move_to_end(key)
-            limit = _effective_cache_max()
-            while len(cache) > limit:
-                if _state.get("experimental_enabled") and _state.get("experimental_hot_schema_protection"):
-                    # 频次最低者优先淘汰；频次相同时 OrderedDict 中更旧者优先。
-                    victim = min(cache, key=lambda item: int(cache[item]))
-                    cache.pop(victim, None)
-                else:
-                    cache.popitem(last=False)
-                if _state.get("experimental_enabled") and _state.get("experimental_debug_logging"):
-                    logger.debug("[schema-cache] 缓存淘汰，当前容量=%d", len(cache))
+        else:
+            elapsed = time.perf_counter() - started
+            evicted = 0
+            try:
+                with _state["lock"]:
+                    _state["native"].append(elapsed)
+                    if sample:
+                        _state["sample_misses"].append(elapsed)
+                    cache = _state["cache"]
+                    if _state.get("experimental_enabled") and _state.get("experimental_hot_schema_protection"):
+                        _insert_hot_key_unlocked(cache, key, 1)
+                    else:
+                        cache[key] = 1
+                    cache.move_to_end(key)
+                    limit = _effective_cache_max()
+                    while len(cache) > limit:
+                        _evict_one_unlocked(cache)
+                        evicted += 1
+            except Exception as cache_exc:
+                # 缓存维护失败不能改变已经成功的原生校验结果。
+                if _experimental_on("experimental_debug_logging"):
+                    logger.debug("[schema-cache] 缓存写入失败，已保留原生校验结果：%s", cache_exc)
+            if evicted and _experimental_on("experimental_debug_logging"):
+                logger.debug("[schema-cache] 本次缓存淘汰 %d 项", evicted)
+            return result
+        finally:
+            # 无论原生校验、统计或缓存写入如何结束，都唤醒等待者并清理自己的记录。
             if owner_event is not None:
-                _state["pending"].pop(key, None)
-                owner_event.set()
-        return result
+                with _state["lock"]:
+                    if _state["pending"].get(key) is owner_event:
+                        _state["pending"].pop(key, None)
+                    owner_event.set()
 
     fast_validate.__name__ = "_schema_cache_validate_wrapper"
     fast_validate.__doc__ = "可安全停用的 jsonschema.validate 缓存包装器"
@@ -385,7 +567,7 @@ def _is_pristine_jsonschema_validate(callable_obj):
         return False
 
 
-def _call_native(orig, instance, schema, args, kwargs):
+def _call_native(orig, instance, schema, args, kwargs, sample=False):
     """执行原生校验并同步统计；原生校验本身不持共享锁。"""
     started = time.perf_counter()
     try:
@@ -395,11 +577,16 @@ def _call_native(orig, instance, schema, args, kwargs):
         with _state["lock"]:
             _state["failed"] += 1
             _state["native"].append(elapsed)
+            if sample:
+                _state["sample_misses"].append(elapsed)
         if _experimental_on("experimental_debug_logging"):
             logger.debug("[schema-cache] 原生校验失败，已按原行为抛出异常")
         raise
+    elapsed = time.perf_counter() - started
     with _state["lock"]:
-        _state["native"].append(time.perf_counter() - started)
+        _state["native"].append(elapsed)
+        if sample:
+            _state["sample_misses"].append(elapsed)
     return result
 
 
@@ -407,6 +594,38 @@ def _apply_patch_unlocked():
     current = jsonschema.validate
     current_wrapper = _state.get("wrapper")
     wrapper_state = _state.get("wrapper_state")
+
+    # 热重载升级时不能继续复用旧版本闭包，否则新版本的并发修复不会生效。
+    # 若旧包装器仍是入口本身，可安全卸下并安装当前版本；若被第三方包在外层，
+    # 则只旁路旧闭包并要求完整重启，绝不重排第三方包装链。
+    if wrapper_state is not None and wrapper_state.get("version") != _VERSION:
+        if current is current_wrapper:
+            wrapper_state["enabled"] = False
+            if _state.get("orig") is not None:
+                jsonschema.validate = _state["orig"]
+                current = jsonschema.validate
+            _state["wrapper"] = None
+            _state["wrapper_state"] = None
+            _state["enabled"] = False
+            _state["applied"] = False
+            current_wrapper = None
+            wrapper_state = None
+            logger.info("[schema-cache] 已卸下旧版本缓存包装器，准备安装 %s", _VERSION)
+        else:
+            found_old = _find_own_wrapper(current, current_wrapper)
+            if found_old is wrapper_state:
+                wrapper_state["enabled"] = False
+                _state["enabled"] = False
+                _state["applied"] = False
+                logger.warning(
+                    "[schema-cache] 旧版本缓存包装器仍位于第三方包装链内部，已旁路旧缓存；"
+                    "请完整重启 AstrBot 后启用新版本"
+                )
+                return False
+            _state["wrapper"] = None
+            _state["wrapper_state"] = None
+            current_wrapper = None
+            wrapper_state = None
 
     # v1.1.3 及更早共享状态中的包装器没有并发锁。若它仍是入口本身，
     # 安全卸下后再安装线程安全包装器；若被第三方包在外层，则只旁路旧缓存
@@ -550,12 +769,15 @@ def _self_test_unlocked():
         "adaptive_limit": _state.get("adaptive_limit", _state["cache_max"]),
         "sample_hits": tuple(_state.get("sample_hits", ())),
         "sample_misses": tuple(_state.get("sample_misses", ())),
+        "single_flight_timeouts": _state.get("single_flight_timeouts", 0),
+        "single_flight_bypassed": _state.get("single_flight_bypassed", 0),
     }
     try:
         # 确保本轮自检从一次 MISS 开始；结束时完整恢复缓存与统计快照，
         # 不留下测试键，也不挤掉真实 LRU 条目或污染平均耗时。
         test_key = _build_key(params)
         cache.pop(test_key, None)
+        _remove_hot_key_unlocked(test_key)
         hits_before = _state["hits"]
         misses_before = _state["misses"]
         t0 = time.perf_counter()
@@ -597,6 +819,9 @@ def _self_test_unlocked():
         _state["sample_hits"].extend(stats_before["sample_hits"])
         _state["sample_misses"].clear()
         _state["sample_misses"].extend(stats_before["sample_misses"])
+        _state["single_flight_timeouts"] = stats_before["single_flight_timeouts"]
+        _state["single_flight_bypassed"] = stats_before["single_flight_bypassed"]
+        _rebuild_hot_index_unlocked()
 
 
 def _self_test():
@@ -677,6 +902,10 @@ if _API_OK:
                 adaptive_limit = int(_state.get("adaptive_limit", cache_max))
                 adaptive_on = bool(_state.get("experimental_enabled") and _state.get("experimental_adaptive_cache"))
                 experimental_on = bool(_state.get("experimental_enabled"))
+                pending_count = len(_state.get("pending", {}))
+                pending_max = int(_state.get("pending_max", _SINGLE_FLIGHT_PENDING_MAX))
+                single_flight_timeouts = int(_state.get("single_flight_timeouts", 0))
+                single_flight_bypassed = int(_state.get("single_flight_bypassed", 0))
             total = hits + misses
             return json_response({
                 "applied": applied,
@@ -692,6 +921,12 @@ if _API_OK:
                 "avg_native_ms": round((sum(native) / len(native) * 1000), 2) if native else 0,
                 "saved_seconds": round(saved, 1),
                 "experimental_enabled": experimental_on,
+                "single_flight": {
+                    "pending": pending_count,
+                    "pending_max": pending_max,
+                    "timeouts": single_flight_timeouts,
+                    "bypassed": single_flight_bypassed,
+                },
                 "sampling": {
                     "enabled": sampling_on,
                     "hit_samples": len(sample_hits),
@@ -742,13 +977,16 @@ if _API_OK:
                 _state["adaptive_hits"] = 0
                 _state["adaptive_misses"] = 0
                 cache = _state.get("cache")
+                if _state.get("experimental_hot_schema_protection"):
+                    _rebuild_hot_index_unlocked()
+                else:
+                    _state["hot_buckets"] = {}
+                    _state["hot_freq_heap"] = []
+                    _state["hot_freq_set"] = set()
+                    _state["hot_key_freq"] = {}
                 limit = _effective_cache_max()
                 while cache is not None and len(cache) > limit:
-                    if _state.get("experimental_hot_schema_protection"):
-                        victim = min(cache, key=lambda item: int(cache[item]))
-                        cache.pop(victim, None)
-                    else:
-                        cache.popitem(last=False)
+                    _evict_one_unlocked(cache)
                 logger.info(
                     "[schema-cache] 读取配置：enabled=%s，cache_max=%d，实验总开关=%s，实验功能=%s",
                     enabled, cache_max, experimental_enabled,

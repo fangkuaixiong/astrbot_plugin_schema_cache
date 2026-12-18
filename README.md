@@ -1,6 +1,6 @@
 # ToolSchema 校验缓存
 
-![version](https://img.shields.io/badge/version-v1.1.5-blue)
+![version](https://img.shields.io/badge/version-v1.1.6-blue)
 ![AstrBot](https://img.shields.io/badge/AstrBot-4.x-orange)
 ![Python](https://img.shields.io/badge/Python-3.8%2B-green)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)
@@ -98,7 +98,7 @@ AstrBot 管理面板 → 插件管理 → 安装插件 → 输入本仓库地址
 
 **方式二：WebUI 上传**
 
-AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_plugin_schema_cache-v1.1.5.zip` → 重启。压缩包内已带 `astrbot_plugin_schema_cache/` 顶层目录，安装后插件目录名与本插件名一致。
+AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_plugin_schema_cache-v1.1.6.zip` → 重启。压缩包内已带 `astrbot_plugin_schema_cache/` 顶层目录，安装后插件目录名与本插件名一致。
 
 **方式三：手动拷贝**
 
@@ -127,17 +127,17 @@ AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_pl
 
 ## 配置
 
-## 实验性功能（v1.1.5）
+## 实验性功能（v1.1.6）
 
 实验功能采用两级开关：先打开 `experimental_enabled` 总开关，再单独启用需要的实验项目。总开关关闭时所有实验功能均不生效，子开关原有配置会保留；首次安装时总开关和五个子开关全部关闭。
 
-- **1. 同 Schema 并发去重**：并发请求遇到相同缓存键时合并校验；失败后等待者重新竞争校验。
+- **1. 同 Schema 并发去重**：并发请求遇到相同缓存键时合并校验；等待最多 5 秒，超时后等待者可原子接管 owner，避免异常退出留下永久 pending；这意味着极慢的原生校验可能被重复执行一次。owner 退出时通过 `finally` 清理并唤醒等待者。最多登记 1024 个不同待处理键，满载时新键回退原生校验。
 - **2. 性能采样**：以有界样本队列记录命中和原生未命中耗时，可从统计接口查看。
 - **3. 动态缓存容量**：按每 128 次查找的命中率调整有效容量，`cache_max` 仍是硬上限。
-- **4. 高频 Schema 保护**：容量超限时优先淘汰命中频次低的缓存项；启用后不再是严格 LRU。
+- **4. 高频 Schema 保护**：容量超限时通过频率桶与最小频率堆优先淘汰命中频次低的缓存项；同频时淘汰更早命中的条目。启用后不再是严格 LRU，并会使用额外索引内存。
 - **5. 诊断日志**：输出不可缓存回退、校验失败和缓存淘汰等 DEBUG 信息。
 
-实验功能尚需结合实际负载验证收益，建议一次只开启一项并观察 CPU、内存、命中率与响应延迟。
+实验功能尚需结合实际负载验证收益，建议一次只开启一项并观察 CPU、内存、命中率与响应延迟。Single-Flight 的等待超时为 5 秒，超时等待者可竞争接管 owner（极慢校验可能重复执行）；pending 不同键上限为 1024，达到限制时新键直接回退原生校验，不会阻塞请求。
 
 
 插件由 `cmd_config.json` 里的 `disabled_plugins` 列表控制：
@@ -164,10 +164,10 @@ AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_pl
 | `enabled` | 插件配置页 | true | 总开关。关闭后不再接管校验入口（等同原生校验），无需卸载插件。保存后自动重载生效 |
 | `cache_max` | 插件配置页（或 `_conf_schema.json`） | 2048 | 稳定缓存容量上限；实验动态容量开启时仍是硬上限 |
 | `experimental_enabled` | 插件配置页 | false | 实验功能总开关。关闭时五个实验子功能均不生效，但保留子开关配置 |
-| `experimental_single_flight` | 插件配置页 | false | 合并相同 Schema 的并发缓存未命中校验 |
+| `experimental_single_flight` | 插件配置页 | false | 合并相同 Schema 的并发缓存未命中校验；等待超时 5 秒，超时后原子接管 owner；pending 上限 1024 个不同键，满载时回退原生校验 |
 | `experimental_performance_sampling` | 插件配置页 | false | 采样缓存命中和原生校验耗时 |
 | `experimental_adaptive_cache` | 插件配置页 | false | 根据命中率动态调整有效容量，范围 64 至 `cache_max` |
-| `experimental_hot_schema_protection` | 插件配置页 | false | 容量超限时优先淘汰低频缓存项，不再严格按 LRU |
+| `experimental_hot_schema_protection` | 插件配置页 | false | 使用频率桶和最小堆优先淘汰低频缓存项，不再严格按 LRU；有额外索引内存 |
 | `experimental_debug_logging` | 插件配置页 | false | 输出缓存回退、失败和淘汰诊断日志 |
 
 启动日志会打印当前生效的缓存上限：`已代理 jsonschema.validate（缓存上限 N 条）`。默认运行期不输出逐次请求日志；只有显式开启实验 5「缓存诊断日志」后，才会输出回退、失败和淘汰等 DEBUG 信息。关闭插件时会打印累计命中数：
@@ -213,7 +213,7 @@ AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_pl
 
 ## 升级提示
 
-从 v1.1.1 或更早版本升级到 v1.1.5 时，建议完整重启 AstrBot，而不是只热重载插件。旧版本未将包装器状态保存在 `jsonschema` 模块共享命名空间中；完整重启可以清除旧版本可能遗留的闭包。
+从 v1.1.1 或更早版本升级时，建议完整重启 AstrBot，以清除旧版本可能遗留的包装器闭包。v1.1.6 会在热重载时识别并替换可安全卸下的旧版本包装器；如果旧包装器仍嵌在第三方包装链内部，则会旁路旧缓存并提示完整重启，不会重排第三方调用链。
 
 ## 兼容性
 
@@ -239,8 +239,9 @@ AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_pl
 | v1.1.0 | 自检 task 强引用与卸载取消；新增 enabled 总开关、WebUI 统计页面；自检延迟执行不阻塞启动 |
 | v1.1.1 | 修复第三方 `functools.wraps` 复制标记导致的包装器误识别；不再重排调用链；完善旧模块残留处理、兼容范围与安装说明 |
 | v1.1.2 | **修复配置项从未生效**（构造器拒绝 `config`，框架静默回退默认值）；状态挂 `jsonschema` 模块共享命名空间，热重载不再自废缓存；校验失败单独计数；新增"累计节省 CPU 时间"；自检不再留测试键；压缩包补顶层目录与 CHANGELOG |
-| v1.1.3 | 首次安装前验证 `jsonschema.validate` 是原生入口；无法确认第三方包装链时禁用旧缓存并跳过安装，避免命中时绕过第三方逻辑；所有 META_SCHEMA 校验失败纳入独立失败统计且不计入 MISS，非缓存调用也记录原生耗时；自检完整恢复缓存、LRU 顺序和统计快照；将节省指标改为估算校验耗时；补充旧版升级需完整重启的说明 |
 | v1.1.5 | 共享 RLock 并发安全加固；新增实验总开关与五项独立实验功能，默认关闭；自检原子保护与统计快照；保留稳定模式原缓存键和 LRU 行为 |
+| v1.1.6 | Single-Flight 5 秒超时与 owner 原子接管、finally 清理；pending 上限 1024；高频保护改用频率桶与最小堆，限制辅助堆陈旧项；诊断日志移出缓存锁；热重载识别并迁移旧版本包装器 |
+| v1.1.3 | 首次安装前验证 `jsonschema.validate` 是原生入口；无法确认第三方包装链时禁用旧缓存并跳过安装，避免命中时绕过第三方逻辑；所有 META_SCHEMA 校验失败纳入独立失败统计且不计入 MISS，非缓存调用也记录原生耗时；自检完整恢复缓存、LRU 顺序和统计快照；将节省指标改为估算校验耗时；补充旧版升级需完整重启的说明 |
 
 ## 卸载
 
@@ -260,3 +261,23 @@ systemctl restart astrbot
 ## 许可证
 
 MIT License。详见 `LICENSE` 文件。
+
+
+## 更新日志
+
+### v1.1.2
+
+- **修复配置项完全不生效**：AstrBot 以 `cls(context=..., config=...)` 实例化插件，旧版构造器拒绝 `config` 参数，框架吞掉 TypeError 后用无配置方式重建，导致 `cache_max` 恒为 2048、`enabled` 恒为开启。现已显式接收配置，并在日志里打印实际生效值。
+- 修复热重载后缓存静默失效：状态改挂 `jsonschema` 模块共享命名空间，新旧实例共用同一份缓存、计数与包装器句柄。
+- 修复校验失败拉低命中率：失败调用单独计入「校验失败」，不写缓存，也不再算作未命中。
+- 修复自检会把 `__schema_cache_self_test__` 测试键留在缓存里。
+- 新增统计页「累计节省 CPU 时间」与「原生校验平均耗时」，收益可直接量化为时长。
+- 停止补丁时不再清空缓存，重载后可立即继续命中。
+- 压缩包补上 `astrbot_plugin_schema_cache/` 顶层目录，支持面板「从文件安装」；补 `CHANGELOG.md`。
+
+### v1.1.1
+
+- 修复热重载时可能把第三方 `functools.wraps` 包装器误判为本插件包装器的问题。
+- 不再沿调用链剥离并重建包装器；恢复时保留第三方包装顺序。
+- 通过包装器 code object 精确识别本插件闭包，关闭缓存时也避免误禁用第三方包装器。
+- 明确统计视图的 AstrBot 版本要求，并修正手动安装时遗漏 `views/` 目录的问题。
