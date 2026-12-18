@@ -1,7 +1,7 @@
 name: astrbot_plugin_schema_cache
 display_name: ToolSchema 校验缓存
 author: fk
-version: "1.1.6"
+version: "1.1.7"
 desc: 缓存已通过校验的工具参数组合，省掉 AstrBot 每轮重复做 JSON Schema 校验的主线程 CPU 开销。机器越弱、装的插件越多，收益越明显；高配设备通常感觉不到速度变化，但能减少无谓占用，高并发时更稳。插件不改动 AstrBot 核心文件，提供共享锁并发保护，并带有默认关闭的实验功能总开关和五项独立实验功能；Single-Flight 具备等待超时与待处理上限，高频保护采用堆优化；如果 AstrBot 更新导致插件失效，会继续跟进适配。有问题欢迎到 GitHub 反馈。
 
 short_desc: 缓存重复的 JSON Schema 校验，省下这段主线程 CPU 开销

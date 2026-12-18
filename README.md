@@ -1,6 +1,6 @@
 # ToolSchema 校验缓存
 
-![version](https://img.shields.io/badge/version-v1.1.6-blue)
+![version](https://img.shields.io/badge/version-v1.1.7-blue)
 ![AstrBot](https://img.shields.io/badge/AstrBot-4.x-orange)
 ![Python](https://img.shields.io/badge/Python-3.8%2B-green)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)
@@ -98,7 +98,7 @@ AstrBot 管理面板 → 插件管理 → 安装插件 → 输入本仓库地址
 
 **方式二：WebUI 上传**
 
-AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_plugin_schema_cache-v1.1.6.zip` → 重启。压缩包内已带 `astrbot_plugin_schema_cache/` 顶层目录，安装后插件目录名与本插件名一致。
+AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_plugin_schema_cache-v1.1.7.zip` → 重启。压缩包内已带 `astrbot_plugin_schema_cache/` 顶层目录，安装后插件目录名与本插件名一致。
 
 **方式三：手动拷贝**
 
@@ -125,9 +125,9 @@ AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_pl
 - 自检会构造 3 个参数相同的 ToolSchema，并检查统计值是否至少出现一次 MISS、两次 HIT；如果当前 AstrBot 版本的调用路径不符合预期，会输出警告，而不是仅凭耗时推断缓存生效。
 - 自检耗时受设备、依赖版本和运行负载影响，不设统一的毫秒数门槛。
 
-## 配置
+## 实验功能配置
 
-## 实验性功能（v1.1.6）
+## 实验性功能（v1.1.7）
 
 实验功能采用两级开关：先打开 `experimental_enabled` 总开关，再单独启用需要的实验项目。总开关关闭时所有实验功能均不生效，子开关原有配置会保留；首次安装时总开关和五个子开关全部关闭。
 
@@ -242,7 +242,7 @@ AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_pl
 | v1.1.3 | 首次安装前验证 `jsonschema.validate` 是原生入口；无法确认第三方包装链时禁用旧缓存并跳过安装，避免命中时绕过第三方逻辑；所有 META_SCHEMA 校验失败纳入独立失败统计且不计入 MISS，非缓存调用也记录原生耗时；自检完整恢复缓存、LRU 顺序和统计快照；将节省指标改为估算校验耗时；补充旧版升级需完整重启的说明 |
 | v1.1.5 | 共享 RLock 并发安全加固；新增实验总开关与五项独立实验功能，默认关闭；自检原子保护与统计快照；保留稳定模式原缓存键和 LRU 行为 |
 | v1.1.6 | Single-Flight 5 秒超时与 owner 原子接管、finally 清理；pending 上限 1024；高频保护改用频率桶与最小堆，限制辅助堆陈旧项；诊断日志移出缓存锁；热重载识别并迁移旧版本包装器 |
-
+| v1.1.7 | 高频保护堆陈旧项清理阈值优化；Single-Flight pending_full 显式初始化 |
 
 ## 卸载
 
@@ -262,7 +262,3 @@ systemctl restart astrbot
 ## 许可证
 
 MIT License。详见 `LICENSE` 文件。
-
-
-## 更新日志
-

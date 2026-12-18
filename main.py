@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
-"""ToolSchema 参数校验缓存（可开关）v1.1.6
+"""ToolSchema 参数校验缓存（可开关）v1.1.7
 
 在 jsonschema.validate() 入口做代理，仅缓存已经通过官方 META_SCHEMA
 校验的 JSON 原生参数对象。非 JSON 原生类型不参与缓存，避免不同 Python
 类型被 JSON 序列化成相同内容后发生错误命中。
+
+v1.1.7：
+- 高频保护最小堆采用与频率桶数量挂钩的紧凑阈值，及时清理陈旧项。
+- Single-Flight 循环前初始化 pending_full，避免依赖分支赋值。
 
 v1.1.6：
 - Single-Flight 等待增加 5 秒超时；等待者超时后仅在 Event 身份仍匹配时原子接管 owner。
@@ -43,7 +47,7 @@ except Exception:  # pragma: no cover
     _WEB_OK = False
 
 _PLUGIN_NAME = "astrbot_plugin_schema_cache"
-_VERSION = "1.1.6"
+_VERSION = "1.1.7"
 _MARK = "_schema_cache_wrapper"
 _SINGLE_FLIGHT_WAIT_TIMEOUT = 5.0
 _SINGLE_FLIGHT_PENDING_MAX = 1024
@@ -168,17 +172,27 @@ def _build_key(instance):
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def _avg_native_seconds_unlocked():
+    """调用方必须已持有 _state["lock"]。"""
+    samples = _state["native"]
+    if not samples:
+        return 0.0
+    return sum(samples) / len(samples)
+
+
 def _avg_native_seconds():
     with _state["lock"]:
-        samples = _state["native"]
-        if not samples:
-            return 0.0
-        return sum(samples) / len(samples)
+        return _avg_native_seconds_unlocked()
+
+
+def _experimental_on_unlocked(name):
+    """调用方必须已持有 _state["lock"]。"""
+    return bool(_state.get("experimental_enabled") and _state.get(name))
 
 
 def _experimental_on(name):
     with _state["lock"]:
-        return bool(_state.get("experimental_enabled") and _state.get(name))
+        return _experimental_on_unlocked(name)
 
 
 def _effective_cache_max():
@@ -217,7 +231,7 @@ def _compact_hot_heap_unlocked():
     """惰性删除造成的堆陈旧项过多时重建，限制长期运行的辅助内存。"""
     buckets = _state.get("hot_buckets", {})
     heap = _state.get("hot_freq_heap", [])
-    if len(heap) > max(128, len(buckets) * 4):
+    if len(heap) > len(buckets) * 3 + 32:
         fresh = list(buckets)
         heapq.heapify(fresh)
         _state["hot_freq_heap"] = fresh
@@ -327,30 +341,34 @@ def _evict_one_unlocked(cache):
     return victim
 
 
+def _record_adaptive_lookup_unlocked(is_hit):
+    """调用方必须已持有 _state["lock"]。每 128 次查找调整有效容量，cache_max 始终是硬上限。"""
+    if not (_state.get("experimental_enabled") and _state.get("experimental_adaptive_cache")):
+        return
+    if is_hit:
+        _state["adaptive_hits"] += 1
+    else:
+        _state["adaptive_misses"] += 1
+    total = _state["adaptive_hits"] + _state["adaptive_misses"]
+    if total < 128:
+        return
+    rate = _state["adaptive_hits"] / total
+    limit = max(64, min(_state["cache_max"], int(_state.get("adaptive_limit", 256))))
+    if rate >= 0.60 and limit < _state["cache_max"]:
+        limit = min(_state["cache_max"], limit + max(64, limit // 4))
+    elif rate < 0.20 and limit > 64:
+        limit = max(64, limit - max(64, limit // 4))
+    _state["adaptive_limit"] = limit
+    _state["adaptive_hits"] = 0
+    _state["adaptive_misses"] = 0
+    cache = _state["cache"]
+    while len(cache) > limit:
+        _evict_one_unlocked(cache)
+
+
 def _record_adaptive_lookup(is_hit):
-    """每 128 次缓存查找调整一次有效容量，cache_max 始终是硬上限。"""
     with _state["lock"]:
-        if not (_state.get("experimental_enabled") and _state.get("experimental_adaptive_cache")):
-            return
-        if is_hit:
-            _state["adaptive_hits"] += 1
-        else:
-            _state["adaptive_misses"] += 1
-        total = _state["adaptive_hits"] + _state["adaptive_misses"]
-        if total < 128:
-            return
-        rate = _state["adaptive_hits"] / total
-        limit = max(64, min(_state["cache_max"], int(_state.get("adaptive_limit", 256))))
-        if rate >= 0.60 and limit < _state["cache_max"]:
-            limit = min(_state["cache_max"], limit + max(64, limit // 4))
-        elif rate < 0.20 and limit > 64:
-            limit = max(64, limit - max(64, limit // 4))
-        _state["adaptive_limit"] = limit
-        _state["adaptive_hits"] = 0
-        _state["adaptive_misses"] = 0
-        cache = _state["cache"]
-        while len(cache) > limit:
-            _evict_one_unlocked(cache)
+        return _record_adaptive_lookup_unlocked(is_hit)
 
 
 def _cfg_get(cfg, key, default=None):
@@ -390,17 +408,19 @@ def _make_wrapper(orig):
         sample = _experimental_on("experimental_performance_sampling")
         wait_event = None
         owner_event = None
+        pending_full = False
         while True:
             hit_started = time.perf_counter() if sample else 0.0
             with _state["lock"]:
                 cache = _state["cache"]
                 if key in cache:
+                    # 已进入共享锁，全部用 unlocked 变体，避免重复加解锁。
                     _state["hits"] += 1
-                    _state["saved"] += _avg_native_seconds()
-                    if _state.get("experimental_enabled") and _state.get("experimental_hot_schema_protection"):
+                    _state["saved"] += _avg_native_seconds_unlocked()
+                    if _experimental_on_unlocked("experimental_hot_schema_protection"):
                         _record_hot_hit_unlocked(cache, key)
                     cache.move_to_end(key)
-                    _record_adaptive_lookup(True)
+                    _record_adaptive_lookup_unlocked(True)
                     if sample:
                         _state["sample_hits"].append(time.perf_counter() - hit_started)
                     return None
@@ -821,7 +841,8 @@ def _self_test_unlocked():
         _state["sample_misses"].extend(stats_before["sample_misses"])
         _state["single_flight_timeouts"] = stats_before["single_flight_timeouts"]
         _state["single_flight_bypassed"] = stats_before["single_flight_bypassed"]
-        _rebuild_hot_index_unlocked()
+        if _experimental_on_unlocked("experimental_hot_schema_protection"):
+            _rebuild_hot_index_unlocked()
 
 
 def _self_test():
