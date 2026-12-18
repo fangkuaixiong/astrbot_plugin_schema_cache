@@ -25,6 +25,14 @@
     button { margin-top: 20px; padding: 9px 18px; border: 0; border-radius: 8px; cursor: pointer;
              background: #1a73e8; color: #fff; font-size: 14px; }
     .foot { margin-top: 16px; font-size: 12px; opacity: .6; line-height: 1.7; }
+    .measure { margin-top: 18px; }
+    .measure h2 { font-size: 16px; margin: 0 0 10px; }
+    .measure-note { font-size: 12px; opacity: .65; margin: 8px 0 12px; line-height: 1.6; }
+    .measure-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+    .measure-card { border-radius: 10px; padding: 14px; background: var(--dsh-card, #fff); }
+    .measure-card .label { font-size: 12px; opacity: .7; }
+    .measure-card .value { font-size: 20px; font-weight: 600; margin-top: 5px; }
+    .prefix-list { margin: 6px 0 0; padding-left: 20px; font: 12px/1.8 ui-monospace, monospace; }
   </style>
 </head>
 <body>
@@ -45,6 +53,23 @@
     <div class="card"><div class="label">Single-Flight pending / 上限</div><div class="value" id="pending">-</div></div>
     <div class="card"><div class="label">Single-Flight 超时 / 满载回退</div><div class="value" id="singleflight">-</div></div>
   </div>
+
+  <section class="measure" id="measure-panel" hidden>
+    <h2>性能测量诊断</h2>
+    <div class="measure-note" id="measure-note"></div>
+    <div class="measure-grid">
+      <div class="measure-card"><div class="label">采样键计算次数 / 平均耗时</div><div class="value" id="m-key">-</div></div>
+      <div class="measure-card"><div class="label">键计算最大耗时</div><div class="value" id="m-key-max">-</div></div>
+      <div class="measure-card"><div class="label">锁平均等待 / 持有</div><div class="value" id="m-lock">-</div></div>
+      <div class="measure-card"><div class="label">锁最大等待 / 持有</div><div class="value" id="m-lock-max">-</div></div>
+      <div class="measure-card"><div class="label">缓存淘汰 / 原生回退</div><div class="value" id="m-evict-fallback">-</div></div>
+      <div class="measure-card"><div class="label">一次性 Schema 淘汰</div><div class="value" id="m-once">-</div></div>
+      <div class="measure-card"><div class="label">当前跟踪 Schema</div><div class="value" id="m-tracked">-</div></div>
+      <div class="measure-card"><div class="label">高频保护索引：频率桶 / 堆</div><div class="value" id="m-hot">-</div></div>
+    </div>
+    <div class="measure-note">采样率仅影响耗时和热门前缀统计；淘汰、回退及一次性 Schema 计数为诊断开启期间的实际计数。一次性 Schema 仅统计诊断开启后新进入缓存且被完整跟踪的条目。</div>
+    <div class="measure-card"><div class="label">热门哈希前缀（采样命中 Top 10）</div><ol class="prefix-list" id="m-prefixes"><li>暂无数据</li></ol></div>
+  </section>
 
   <button id="refresh">刷新</button>
   <div class="foot" id="foot"></div>
