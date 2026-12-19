@@ -1,16 +1,17 @@
 # -*- coding: utf-8 -*-
-"""ToolSchema 参数校验缓存（可开关）v1.1.8-measure
+"""ToolSchema 参数校验缓存（可开关）v1.1.9
 
 在 jsonschema.validate() 入口做代理，仅缓存已经通过官方 META_SCHEMA
 校验的 JSON 原生参数对象。非 JSON 原生类型不参与缓存，避免不同 Python
 类型被 JSON 序列化成相同内容后发生错误命中。
 
+v1.1.9：
+- 显式 cls=None 或 cls=Draft202012Validator 现在可规范化进入缓存；instance/schema 的纯关键字写法原本就由 Python 参数绑定支持。其他 validator 与额外参数安全旁路。
+- 新增原生校验耗时采样率配置，默认 1（保持旧行为），可调大以减少统计写入。
+- 新增启动自检延迟配置，默认 3 秒，设为 0 可禁用自动自检；自检恢复采样序号。
+
 v1.1.8-measure：
-- 测量计数器统一使用共享 RLock 保护，诊断关闭时保留无锁快速旁路。
-- 热门哈希前缀改为最多 512 项的有界 LRU；前缀次数明确为采样命中数。
-- 一次性 Schema 改为缓存键级真实命中跟踪，只统计诊断开启后新写入并跟踪到淘汰的条目。
-- 淘汰与原生回退计数改为诊断开启期间的实际计数；自检恢复测量快照。
-- 统计页面新增性能测量诊断展示。
+- 默认关闭的性能测量诊断：键计算耗时、锁等待/持有、缓存效率、一次性 Schema、热门哈希前缀；不改变缓存行为。
 
 v1.1.7：
 - 高频保护最小堆采用与频率桶数量挂钩的紧凑阈值，及时清理陈旧项。
@@ -54,7 +55,7 @@ except Exception:  # pragma: no cover
     _WEB_OK = False
 
 _PLUGIN_NAME = "astrbot_plugin_schema_cache"
-_VERSION = "1.1.8-measure"
+_VERSION = "1.1.9"
 _MARK = "_schema_cache_wrapper"
 _SINGLE_FLIGHT_WAIT_TIMEOUT = 5.0
 _SINGLE_FLIGHT_PENDING_MAX = 1024
@@ -88,6 +89,8 @@ def _get_shared_state():
     # 兼容热重载前由 v1.1.3 创建的共享状态。setdefault 保证新旧模块
     # 最终引用同一把锁，而不是每个插件实例各自创建锁。
     state.setdefault("lock", threading.RLock())
+    state.setdefault("native_sample_rate", 1)
+    state.setdefault("native_sample_seq", 0)
     state.setdefault("pending", {})
     state.setdefault("pending_max", _SINGLE_FLIGHT_PENDING_MAX)
     state.setdefault("single_flight_timeouts", 0)
@@ -193,6 +196,15 @@ def _build_key(instance):
         separators=(",", ":"),
     )
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _record_native_sample_unlocked(elapsed):
+    """按配置频率记录原生校验耗时；调用方必须持有共享锁。"""
+    rate = max(1, int(_state.get("native_sample_rate", 1)))
+    seq = int(_state.get("native_sample_seq", 0)) + 1
+    _state["native_sample_seq"] = seq
+    if seq % rate == 0:
+        _state["native"].append(elapsed)
 
 
 def _avg_native_seconds_unlocked():
@@ -501,18 +513,22 @@ def _make_wrapper(orig):
     """创建独立闭包；共享锁只保护状态，昂贵的原生校验始终在锁外。"""
     wrapper_state = {"enabled": True, "threadsafe": True, "version": _VERSION}
 
-    def fast_validate(instance, schema, *args, **kwargs):
+    def fast_validate(instance, schema, cls=None, *args, **kwargs):
         with _state["lock"]:
             wrapper_enabled = wrapper_state["enabled"]
         if not wrapper_enabled:
-            return orig(instance, schema, *args, **kwargs)
+            return orig(instance, schema, cls, *args, **kwargs)
 
         if schema is not jsonschema.Draft202012Validator.META_SCHEMA:
-            return orig(instance, schema, *args, **kwargs)
-        if args or kwargs:
+            return orig(instance, schema, cls, *args, **kwargs)
+        # jsonschema.validate 的 instance/schema 本身支持位置或关键字传参，
+        # wrapper 显式绑定二者后，两种写法都进入同一缓存路径。cls=None 与
+        # 显式 Draft202012Validator 等价；其他 cls/构造参数可能改变语义，安全旁路。
+        cacheable_cls = cls is None or cls is jsonschema.Draft202012Validator
+        if not cacheable_cls or args or kwargs:
             if _state.get("measure_enabled"):
                 _measure_record_fallback()
-            return _call_native(orig, instance, schema, args, kwargs)
+            return _call_native(orig, instance, schema, cls, args, kwargs)
 
         measure_this = _measure_active()
         key_t0 = time.perf_counter() if measure_this else 0.0
@@ -525,7 +541,7 @@ def _make_wrapper(orig):
                 _measure_record_fallback()
             if _experimental_on("experimental_debug_logging"):
                 logger.debug("[schema-cache] 参数不可缓存，回退原生校验：%s", exc)
-            return _call_native(orig, instance, schema, args, kwargs)
+            return _call_native(orig, instance, schema, cls, args, kwargs)
         if measure_this:
             _measure_record_key(time.perf_counter() - key_t0)
 
@@ -606,16 +622,16 @@ def _make_wrapper(orig):
         if pending_full:
             if _state.get("measure_enabled"):
                 _measure_record_fallback()
-            return _call_native(orig, instance, schema, args, kwargs, sample=sample)
+            return _call_native(orig, instance, schema, cls, args, kwargs, sample=sample)
 
         started = time.perf_counter()
         try:
-            result = orig(instance, schema, *args, **kwargs)
+            result = orig(instance, schema, cls, *args, **kwargs)
         except BaseException:
             elapsed = time.perf_counter() - started
             with _state["lock"]:
                 _state["failed"] += 1
-                _state["native"].append(elapsed)
+                _record_native_sample_unlocked(elapsed)
                 if sample:
                     _state["sample_misses"].append(elapsed)
             if _experimental_on("experimental_debug_logging"):
@@ -626,7 +642,7 @@ def _make_wrapper(orig):
             evicted = 0
             try:
                 with _state["lock"]:
-                    _state["native"].append(elapsed)
+                    _record_native_sample_unlocked(elapsed)
                     if sample:
                         _state["sample_misses"].append(elapsed)
                     cache = _state["cache"]
@@ -729,16 +745,16 @@ def _is_pristine_jsonschema_validate(callable_obj):
         return False
 
 
-def _call_native(orig, instance, schema, args, kwargs, sample=False):
+def _call_native(orig, instance, schema, cls, args, kwargs, sample=False):
     """执行原生校验并同步统计；原生校验本身不持共享锁。"""
     started = time.perf_counter()
     try:
-        result = orig(instance, schema, *args, **kwargs)
+        result = orig(instance, schema, cls, *args, **kwargs)
     except Exception:
         elapsed = time.perf_counter() - started
         with _state["lock"]:
             _state["failed"] += 1
-            _state["native"].append(elapsed)
+            _record_native_sample_unlocked(elapsed)
             if sample:
                 _state["sample_misses"].append(elapsed)
         if _experimental_on("experimental_debug_logging"):
@@ -746,7 +762,7 @@ def _call_native(orig, instance, schema, args, kwargs, sample=False):
         raise
     elapsed = time.perf_counter() - started
     with _state["lock"]:
-        _state["native"].append(elapsed)
+        _record_native_sample_unlocked(elapsed)
         if sample:
             _state["sample_misses"].append(elapsed)
     return result
@@ -926,6 +942,7 @@ def _self_test_unlocked():
         "failed": _state["failed"],
         "saved": _state["saved"],
         "native": tuple(_state["native"]),
+        "native_sample_seq": _state.get("native_sample_seq", 0),
         "adaptive_hits": _state.get("adaptive_hits", 0),
         "adaptive_misses": _state.get("adaptive_misses", 0),
         "adaptive_limit": _state.get("adaptive_limit", _state["cache_max"]),
@@ -982,6 +999,7 @@ def _self_test_unlocked():
         _state["saved"] = stats_before["saved"]
         _state["native"].clear()
         _state["native"].extend(stats_before["native"])
+        _state["native_sample_seq"] = stats_before["native_sample_seq"]
         _state["adaptive_hits"] = stats_before["adaptive_hits"]
         _state["adaptive_misses"] = stats_before["adaptive_misses"]
         _state["adaptive_limit"] = stats_before["adaptive_limit"]
@@ -1107,6 +1125,8 @@ if _API_OK:
                 "cache_max": cache_max,
                 "effective_cache_max": adaptive_limit if adaptive_on else cache_max,
                 "avg_native_ms": round((sum(native) / len(native) * 1000), 2) if native else 0,
+                "native_samples": len(native),
+                "native_sample_rate": int(_state.get("native_sample_rate", 1)),
                 "saved_seconds": round(saved, 1),
                 "experimental_enabled": experimental_on,
                 "single_flight": {
@@ -1173,6 +1193,14 @@ if _API_OK:
                 measure_sample = max(1, min(100000, int(_cfg_get(cfg, "measure_sample", 1000))))
             except (TypeError, ValueError, OverflowError):
                 measure_sample = 1000
+            try:
+                native_sample_rate = max(1, min(100000, int(_cfg_get(cfg, "native_sample_rate", 1))))
+            except (TypeError, ValueError, OverflowError):
+                native_sample_rate = 1
+            try:
+                self_test_delay = max(0, min(300, int(_cfg_get(cfg, "self_test_delay", 3))))
+            except (TypeError, ValueError, OverflowError):
+                self_test_delay = 3
             exp_values = {
                 "experimental_single_flight": as_bool("experimental_single_flight", False),
                 "experimental_performance_sampling": as_bool("experimental_performance_sampling", False),
@@ -1187,6 +1215,11 @@ if _API_OK:
                 was_measure_enabled = bool(_state.get("measure_enabled"))
                 _state["measure_enabled"] = measure_enabled
                 _state["measure_sample"] = measure_sample
+                if int(_state.get("native_sample_rate", 1)) != native_sample_rate:
+                    # 采样频率变化后清空旧样本并重置序号，避免不同采样策略混算。
+                    _state["native"].clear()
+                    _state["native_sample_seq"] = 0
+                _state["native_sample_rate"] = native_sample_rate
                 if not measure_enabled:
                     _state["measure_tracked_hits"].clear()
                 elif not was_measure_enabled:
@@ -1228,11 +1261,13 @@ if _API_OK:
                     return
                 applied = _apply_patch()
 
-            if applied:
+            if applied and self_test_delay > 0:
                 async def _delayed_self_test():
-                    await asyncio.sleep(3)
+                    await asyncio.sleep(self_test_delay)
                     _self_test()
                 self._selftest_task = asyncio.create_task(_delayed_self_test())
+            elif applied:
+                logger.info("[schema-cache] 已按配置禁用启动自检")
 
         async def terminate(self):
             # 卸载时取消尚未执行的自检，避免停 plugin 后仍跑一次自检
