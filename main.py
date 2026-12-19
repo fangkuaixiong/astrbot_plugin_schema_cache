@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ToolSchema 参数校验缓存（可开关）v1.1.9
+"""ToolSchema 参数校验缓存（可开关）v1.1.9.1
 
 在 jsonschema.validate() 入口做代理，仅缓存已经通过官方 META_SCHEMA
 校验的 JSON 原生参数对象。非 JSON 原生类型不参与缓存，避免不同 Python
@@ -55,7 +55,7 @@ except Exception:  # pragma: no cover
     _WEB_OK = False
 
 _PLUGIN_NAME = "astrbot_plugin_schema_cache"
-_VERSION = "1.1.9"
+_VERSION = "1.1.9.1"
 _MARK = "_schema_cache_wrapper"
 _SINGLE_FLIGHT_WAIT_TIMEOUT = 5.0
 _SINGLE_FLIGHT_PENDING_MAX = 1024
