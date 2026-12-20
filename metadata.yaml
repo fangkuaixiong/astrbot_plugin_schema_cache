@@ -1,7 +1,7 @@
 name: astrbot_plugin_schema_cache
 display_name: ToolSchema 校验缓存
 author: fk
-version: "1.1.9.1"
+version: "1.2.0"
 desc: 让您的陪伴角色（您最喜爱的虚拟人物）回复消息尽量更加流畅、迅速！
 
 short_desc: 让您的陪伴角色（您最喜爱的虚拟人物）回复消息尽量更加流畅、迅速！

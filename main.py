@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
-"""ToolSchema 参数校验缓存（可开关）v1.1.9.1
+"""ToolSchema 参数校验缓存（可开关）v1.2.0
 
 在 jsonschema.validate() 入口做代理，仅缓存已经通过官方 META_SCHEMA
 校验的 JSON 原生参数对象。非 JSON 原生类型不参与缓存，避免不同 Python
 类型被 JSON 序列化成相同内容后发生错误命中。
+
+v1.2.0：
+- 并发去重与高频保护转为默认开启的正常功能，不再依赖实验总开关；各自开关仍可独立关闭。
 
 v1.1.9：
 - 显式 cls=None 或 cls=Draft202012Validator 现在可规范化进入缓存；instance/schema 的纯关键字写法原本就由 Python 参数绑定支持。其他 validator 与额外参数安全旁路。
@@ -55,7 +58,7 @@ except Exception:  # pragma: no cover
     _WEB_OK = False
 
 _PLUGIN_NAME = "astrbot_plugin_schema_cache"
-_VERSION = "1.1.9.1"
+_VERSION = "1.2.0"
 _MARK = "_schema_cache_wrapper"
 _SINGLE_FLIGHT_WAIT_TIMEOUT = 5.0
 _SINGLE_FLIGHT_PENDING_MAX = 1024
@@ -100,10 +103,10 @@ def _get_shared_state():
     state.setdefault("hot_freq_set", set())
     state.setdefault("hot_key_freq", {})
     state.setdefault("experimental_enabled", False)
-    state.setdefault("experimental_single_flight", False)
+    state.setdefault("experimental_single_flight", True)
     state.setdefault("experimental_performance_sampling", False)
     state.setdefault("experimental_adaptive_cache", False)
-    state.setdefault("experimental_hot_schema_protection", False)
+    state.setdefault("experimental_hot_schema_protection", True)
     state.setdefault("experimental_debug_logging", False)
     state.setdefault("adaptive_limit", 256)
     state.setdefault("adaptive_hits", 0)
@@ -230,6 +233,16 @@ def _experimental_on(name):
         return _experimental_on_unlocked(name)
 
 
+def _stable_on_unlocked(name):
+    """稳定功能：不依赖实验总开关，只受自身开关控制。调用方须持锁。"""
+    return bool(_state.get(name))
+
+
+def _stable_on(name):
+    with _state["lock"]:
+        return _stable_on_unlocked(name)
+
+
 def _effective_cache_max():
     with _state["lock"]:
         if _state.get("experimental_enabled") and _state.get("experimental_adaptive_cache"):
@@ -344,7 +357,7 @@ def _record_hot_hit_unlocked(cache, key):
 
 def _evict_one_unlocked(cache):
     """按当前策略淘汰一项；高频保护使用频率堆与桶，避免全量扫描。"""
-    if _state.get("experimental_enabled") and _state.get("experimental_hot_schema_protection"):
+    if _stable_on_unlocked("experimental_hot_schema_protection"):
         if not isinstance(_state.get("hot_buckets"), dict):
             _rebuild_hot_index_unlocked()
         buckets = _state["hot_buckets"]
@@ -545,7 +558,7 @@ def _make_wrapper(orig):
         if measure_this:
             _measure_record_key(time.perf_counter() - key_t0)
 
-        single_flight = _experimental_on("experimental_single_flight")
+        single_flight = _stable_on("experimental_single_flight")
         sample = _experimental_on("experimental_performance_sampling")
         wait_event = None
         owner_event = None
@@ -564,7 +577,7 @@ def _make_wrapper(orig):
                     if _state.get("measure_enabled"):
                         _measure_track_hit_unlocked(key)
                     _state["saved"] += _avg_native_seconds_unlocked()
-                    if _experimental_on_unlocked("experimental_hot_schema_protection"):
+                    if _stable_on_unlocked("experimental_hot_schema_protection"):
                         _record_hot_hit_unlocked(cache, key)
                     cache.move_to_end(key)
                     _record_adaptive_lookup_unlocked(True)
@@ -646,7 +659,7 @@ def _make_wrapper(orig):
                     if sample:
                         _state["sample_misses"].append(elapsed)
                     cache = _state["cache"]
-                    if _state.get("experimental_enabled") and _state.get("experimental_hot_schema_protection"):
+                    if _stable_on_unlocked("experimental_hot_schema_protection"):
                         _insert_hot_key_unlocked(cache, key, 1)
                     else:
                         cache[key] = 1
@@ -1017,7 +1030,7 @@ def _self_test_unlocked():
         _state["measure_hits_by_prefix"] = stats_before["measure_hits_by_prefix"]
         _state["measure_tracked_hits"] = stats_before["measure_tracked_hits"]
         _state["measure_seq"] = stats_before["measure_seq"]
-        if _experimental_on_unlocked("experimental_hot_schema_protection"):
+        if _stable_on_unlocked("experimental_hot_schema_protection"):
             _rebuild_hot_index_unlocked()
 
 
@@ -1226,7 +1239,10 @@ if _API_OK:
                     # 开始新一轮精确跟踪；已有缓存条目不冒充完整跟踪样本。
                     _state["measure_tracked_hits"].clear()
                 for key, value in exp_values.items():
-                    _state[key] = bool(experimental_enabled and value)
+                    if key in ("experimental_single_flight", "experimental_hot_schema_protection"):
+                        _state[key] = bool(value)  # 稳定功能：不受实验总开关约束
+                    else:
+                        _state[key] = bool(experimental_enabled and value)
                 if not _state.get("experimental_adaptive_cache"):
                     _state["adaptive_limit"] = cache_max
                 elif not adaptive_was_enabled:
@@ -1249,7 +1265,7 @@ if _API_OK:
                 logger.info(
                     "[schema-cache] 读取配置：enabled=%s，cache_max=%d，实验总开关=%s，实验功能=%s，诊断=%s(1/%d)",
                     enabled, cache_max, experimental_enabled,
-                    [key for key, value in exp_values.items() if experimental_enabled and value],
+                    [key for key, value in exp_values.items() if (key in ("experimental_single_flight","experimental_hot_schema_protection") and value) or (experimental_enabled and value)],
                     measure_enabled, measure_sample,
                 )
                 if not enabled:

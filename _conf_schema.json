@@ -20,10 +20,10 @@
     "default": false
   },
   "experimental_single_flight": {
-    "description": "实验 1：同 Schema 并发去重",
-    "hint": "相同缓存键并发未命中时合并原生校验；等待最多 5 秒，超时后仅在原 owner Event 仍有效时原子接管，极慢校验可能重复执行。最多登记 1024 个不同待处理缓存键，满载时新键回退原生校验。依赖实验性功能总开关。",
+    "description": "同 Schema 并发去重（稳定功能）",
+    "hint": "默认开启。多个并发请求校验同一 Schema 时合并为一次，避免重复校验；已稳定运行，可放心使用。关闭后退回各自独立校验。",
     "type": "bool",
-    "default": false
+    "default": true
   },
   "experimental_performance_sampling": {
     "description": "实验 2：缓存性能采样",
@@ -38,10 +38,10 @@
     "default": false
   },
   "experimental_hot_schema_protection": {
-    "description": "实验 4：高频 Schema 保护",
-    "hint": "记录缓存项命中频次；容量超限时通过频率桶优先淘汰命中频次较低的条目，同频时淘汰更早命中的条目。使用额外索引内存，开启后会改变 LRU 淘汰策略。依赖实验性功能总开关。",
+    "description": "高频 Schema 保护（稳定功能）",
+    "hint": "默认开启。频繁出现的 Schema 在缓存淘汰时优先保留，提升命中率；已稳定运行，可放心使用。关闭后使用普通 LRU 淘汰。",
     "type": "bool",
-    "default": false
+    "default": true
   },
   "experimental_debug_logging": {
     "description": "实验 5：缓存诊断日志",

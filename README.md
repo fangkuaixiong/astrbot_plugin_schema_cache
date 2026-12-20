@@ -1,6 +1,6 @@
 # ToolSchema 校验缓存
 
-![version](https://img.shields.io/badge/version-v1.1.9.1-blue)
+![version](https://img.shields.io/badge/version-v1.2.0-blue)
 ![AstrBot](https://img.shields.io/badge/AstrBot-4.x-orange)
 ![Python](https://img.shields.io/badge/Python-3.8%2B-green)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)
@@ -279,7 +279,7 @@ AstrBot 管理面板 → 插件管理 → 从文件安装 → 选择 `astrbot_pl
 | v1.1.7 | 高频保护堆陈旧项清理阈值优化；Single-Flight pending_full 显式初始化 |
 | v1.1.8-measure | 测量版：默认关闭的诊断开关与采样率，记录键计算/锁竞争/缓存效率/一次性 Schema/热门前缀；不改变缓存行为 |
 | v1.1.9 | 兼容 validate 关键字参数；增加原生校验耗时采样率与启动自检延迟配置 |
-| v1.1.9.1 | 补齐 v1.1.9 漏写的两个配置项（native_sample_rate / self_test_delay），修复 README 版本顺序、徽章 404 与 CHANGELOG 缺项 |
+| v1.2.0 | 正式稳定版：并发去重与高频保护转为默认开启的正常功能；综合此前全部修复（配置项补全、版本顺序、徽章 404、CHANGELOG 缺项）与诊断能力 |
 
 ## 卸载
 
