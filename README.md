@@ -1,17 +1,42 @@
-# ToolSchema 校验缓存
+<h1 align="center">
+  <img src="./logo.png" width="44" height="44" align="absmiddle" alt="">
+  ToolSchema 校验缓存
+</h1>
 
-![version](https://img.shields.io/badge/version-v1.2.0-blue)
-![AstrBot](https://img.shields.io/badge/AstrBot-4.x-orange)
-![Python](https://img.shields.io/badge/Python-3.8%2B-green)
-![license](https://img.shields.io/badge/license-MIT-lightgrey)
+<p align="center">
+  <img src="./docs/banner.png" width="760" alt="蓝色长发女孩伸手，身旁有一个小机器人">
+</p>
 
-> **仓库地址**：`https://github.com/fangkuaixiong/astrbot_plugin_schema_cache`
+<p align="center">
+  <strong>让工具校验更轻一点。</strong><br>
+  自动缓存已校验的工具参数，减少重复的 JSON Schema 校验开销。
+</p>
+
+<p align="center">
+  <strong>AstrBot ≥ 4.16</strong>　·　<code>Python</code>　·　<a href="./LICENSE">MIT</a>
+</p>
+
+<p align="center">
+  <a href="#sc-intro">简介</a> · <a href="#sc-feature">特性</a> · <a href="#sc-start">快速开始</a> · <a href="#sc-config">配置</a> · <a href="#sc-faq">常见问题</a>
+</p>
+
+---
+
+<a name="sc-intro"></a>
+
+## 简介
 
 插件会自动缓存 AstrBot 已经完成校验的工具参数，避免每次对话都重复进行 JSON Schema 校验，从而减少不必要的 CPU 开销，让 AstrBot 运行更加轻松。
 
 无论是低配置设备，还是安装了较多插件的 AstrBot，都能减少重复工作。尤其在多人同时聊天时，有助于降低额外的资源占用，让对话体验尽量更加稳定。
 
 插件无需修改 AstrBot 核心文件，并提供可选实验功能，默认关闭，不影响正常使用。
+
+<p align="center">
+  <img src="./docs/contact.png" width="760" alt="反馈邮箱 672736246@qq.com">
+</p>
+
+> 最新版本 **1.2.1**　·　沿用现有配置和缓存目录，无需手动迁移。 [查看更新日志 →](./CHANGELOG.md)
 
 温馨提示： 如果您的 AstrBot 平时 CPU 占用率本身就比较低（例如只有 10%～20%），或者 CPU 资源主要被其他插件占用，那么安装本插件后，整体性能提升可能不会特别明显。
 
@@ -24,6 +49,8 @@
 如有问题或建议，欢迎前往 GitHub 反馈！
 
 ---
+
+<a name="sc-feature"></a>
 
 ## 特性
 
