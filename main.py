@@ -1,9 +1,20 @@
 # -*- coding: utf-8 -*-
-"""ToolSchema 参数校验缓存（可开关）v1.2.2
+"""ToolSchema 参数校验缓存（可开关）v1.2.4
 
 在 jsonschema.validate() 入口做代理，仅缓存已经通过官方 META_SCHEMA
 校验的 JSON 原生参数对象。非 JSON 原生类型不参与缓存，避免不同 Python
 类型被 JSON 序列化成相同内容后发生错误命中。
+
+v1.2.4：
+- 设置页改为「设置工作台」分类首页 + 分类详情两级结构：先选配置类别，再集中修改该类选项，每次仅保存当前分类且其余配置保持不变。
+- 沿用统计页的 Logo 冰蓝色系，参考「记忆心」设置工作台布局重做分类卡片、详情头部、开关/数值区块和保存栏；移动端恢复为页面内保存栏，不遮挡内容。
+- 分类切换时保留已保存配置，未保存修改返回两次确认，避免手机端原生 confirm 无响应；性能测量诊断与实验总开关的互斥联动在分类详情内继续生效。
+
+v1.2.3：
+- 统计页面新增「设置」视图，可在 WebUI 内直接修改并保存全部插件配置；保存后立即热生效，缓存内容与统计保留。
+- 新增受登录保护的配置读写接口（GET/POST config），按 _conf_schema.json 校验类型与范围；写入使用 AstrBotConfig 官方持久化方法，失败时回滚内存配置。
+- 重构配置应用逻辑，初始化与 WebUI 保存共用同一套规范化与运行时更新流程；性能测量诊断与实验总开关保持互斥。
+- 修正配置项说明与 README 中稳定功能默认值不一致的旧文案。
 
 v1.2.2：
 - 统计页面按插件 Logo 配色与风格重新设计；统计回调兼容带参调用并统一在锁内取快照。
@@ -47,6 +58,7 @@ v1.1.3：
 import asyncio
 import hashlib
 import heapq
+import inspect
 import json
 import math
 import os
@@ -61,9 +73,13 @@ try:
     _WEB_OK = True
 except Exception:  # pragma: no cover
     _WEB_OK = False
+try:
+    from astrbot.api.web import request as _web_request
+except Exception:  # pragma: no cover
+    _web_request = None
 
 _PLUGIN_NAME = "astrbot_plugin_schema_cache"
-_VERSION = "1.2.2"
+_VERSION = "1.2.4"
 _MARK = "_schema_cache_wrapper"
 _SINGLE_FLIGHT_WAIT_TIMEOUT = 5.0
 _SINGLE_FLIGHT_PENDING_MAX = 1024
@@ -437,6 +453,195 @@ def _cfg_get(cfg, key, default=None):
     except Exception:
         value = getattr(cfg, key, default)
     return default if value is None else value
+
+
+_MISSING = object()
+_CONFIG_KEYS = (
+    "enabled",
+    "cache_max",
+    "experimental_single_flight",
+    "experimental_hot_schema_protection",
+    "native_sample_rate",
+    "self_test_delay",
+    "measure_enabled",
+    "measure_sample",
+    "experimental_enabled",
+    "experimental_performance_sampling",
+    "experimental_adaptive_cache",
+    "experimental_debug_logging",
+)
+_CONFIG_BOOL_KEYS = frozenset({
+    "enabled",
+    "experimental_enabled",
+    "experimental_single_flight",
+    "experimental_performance_sampling",
+    "experimental_adaptive_cache",
+    "experimental_hot_schema_protection",
+    "experimental_debug_logging",
+    "measure_enabled",
+})
+_CONFIG_INT_RANGES = {
+    "cache_max": (64, 65536),
+    "native_sample_rate": (1, 100000),
+    "self_test_delay": (0, 300),
+    "measure_sample": (1, 100000),
+}
+_CONFIG_DEFAULTS = {
+    "enabled": True,
+    "cache_max": 2048,
+    "experimental_single_flight": True,
+    "experimental_hot_schema_protection": True,
+    "native_sample_rate": 1,
+    "self_test_delay": 3,
+    "measure_enabled": False,
+    "measure_sample": 1000,
+    "experimental_enabled": False,
+    "experimental_performance_sampling": False,
+    "experimental_adaptive_cache": False,
+    "experimental_debug_logging": False,
+}
+
+
+def _load_conf_schema():
+    """读取插件自带的配置说明；与 AstrBot 原生配置页共用同一份 schema。"""
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_conf_schema.json")
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _cfg_raw_get(cfg, key):
+    """读取原始配置值（不补默认值），用于失败时精确回滚。"""
+    if cfg is None:
+        return _MISSING
+    try:
+        if key in cfg:
+            return cfg[key]
+    except Exception:
+        pass
+    try:
+        return getattr(cfg, key)
+    except Exception:
+        return _MISSING
+
+
+def _cfg_set(cfg, key, value):
+    """写入配置对象；优先使用 dict 接口，兼容属性式配置对象。"""
+    try:
+        cfg[key] = value
+        return
+    except Exception:
+        setattr(cfg, key, value)
+
+
+def _coerce_bool(value, default=False):
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "off", "no", "")
+    return bool(value)
+
+
+def _coerce_int(value, default, minimum, maximum):
+    try:
+        if isinstance(value, bool):
+            raise ValueError("bool is not an int config value")
+        return max(minimum, min(maximum, int(value)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _read_config_values(cfg):
+    """读取并规范化全部插件配置；读取接口与运行逻辑使用同一套结果。"""
+    values = {}
+    for key in _CONFIG_KEYS:
+        default = _CONFIG_DEFAULTS[key]
+        raw = _cfg_get(cfg, key, default)
+        if key in _CONFIG_BOOL_KEYS:
+            values[key] = _coerce_bool(raw, default)
+        else:
+            lo, hi = _CONFIG_INT_RANGES[key]
+            values[key] = _coerce_int(raw, default, lo, hi)
+    return values
+
+
+def _effective_config(values):
+    """把保存值转换为实际运行值：性能测量诊断与实验总开关互斥。"""
+    effective = dict(values)
+    effective["measure_enabled"] = bool(values.get("measure_enabled") and not values.get("experimental_enabled"))
+    return effective
+
+
+def _validate_config_patch(body):
+    """校验 WebUI 提交的配置字段；返回 (patch, error)。"""
+    schema = _load_conf_schema()
+    patch = {}
+    for key in _CONFIG_KEYS:
+        if key not in body:
+            continue
+        raw = body[key]
+        label = (schema.get(key) or {}).get("description") or key
+        if key in _CONFIG_BOOL_KEYS:
+            if isinstance(raw, bool):
+                value = raw
+            elif isinstance(raw, str):
+                text = raw.strip().lower()
+                if text in ("true", "1", "yes", "on"):
+                    value = True
+                elif text in ("false", "0", "no", "off"):
+                    value = False
+                else:
+                    return None, f"「{label}」需为开启或关闭"
+            elif isinstance(raw, int) and raw in (0, 1):
+                value = bool(raw)
+            else:
+                return None, f"「{label}」需为开启或关闭"
+            patch[key] = value
+            continue
+        lo, hi = _CONFIG_INT_RANGES[key]
+        if isinstance(raw, bool):
+            return None, f"「{label}」需为整数"
+        if isinstance(raw, float):
+            if not raw.is_integer():
+                return None, f"「{label}」需为整数"
+            number = int(raw)
+        elif isinstance(raw, int):
+            number = raw
+        elif isinstance(raw, str):
+            try:
+                number = int(raw.strip())
+            except (TypeError, ValueError):
+                return None, f"「{label}」需为整数"
+        else:
+            return None, f"「{label}」需为整数"
+        if number < lo or number > hi:
+            return None, f"「{label}」需在 {lo}–{hi} 之间"
+        patch[key] = number
+    return patch, None
+
+
+async def _persist_config(cfg):
+    """调用 AstrBotConfig 的官方保存方法；同时兼容同步与异步实现。"""
+    if cfg is None:
+        return False
+    errors = []
+    for name in ("save_config", "save"):
+        fn = getattr(cfg, name, None)
+        if not callable(fn):
+            continue
+        try:
+            result = fn()
+            if inspect.isawaitable(result):
+                await result
+            return True
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+    if errors:
+        raise RuntimeError("；".join(errors))
+    return False
 
 
 def _measure_active():
@@ -1089,15 +1294,16 @@ if _API_OK:
                 self.config = config
             self._selftest_task = None
             if _WEB_OK and hasattr(context, "register_web_api"):
-                try:
-                    context.register_web_api(
-                        f"/{_PLUGIN_NAME}/stats",
-                        self.page_stats,
-                        ["GET"],
-                        "Schema 缓存统计",
-                    )
-                except Exception as exc:
-                    logger.warning("[schema-cache] 注册统计页面接口失败: %s", exc)
+                routes = [
+                    (f"/{_PLUGIN_NAME}/stats", self.page_stats, ["GET"], "Schema 缓存统计"),
+                    (f"/{_PLUGIN_NAME}/config", self.page_get_config, ["GET"], "读取 Schema 缓存配置"),
+                    (f"/{_PLUGIN_NAME}/config", self.page_set_config, ["POST"], "保存 Schema 缓存配置"),
+                ]
+                for route, handler, methods, desc in routes:
+                    try:
+                        context.register_web_api(route, handler, methods, desc)
+                    except Exception as exc:
+                        logger.warning("[schema-cache] 注册页面接口 %s 失败: %s", route, exc)
 
         async def page_stats(self, payload=None):
             """返回缓存实时统计；锁内仅复制快照，JSON 在锁外构造。"""
@@ -1191,48 +1397,186 @@ if _API_OK:
                 },
             })
 
-        async def initialize(self):
-            # 重复初始化（如插件重载）时先取消上一轮尚未执行的自检，避免重复调度。
-            old_task = getattr(self, "_selftest_task", None)
-            if old_task is not None and not old_task.done():
-                old_task.cancel()
+        @staticmethod
+        def _dashboard_authenticated():
+            """配置读写接口只接受已登录 AstrBot WebUI 的请求。"""
+            try:
+                return _web_request is not None and bool(getattr(_web_request, "username", None))
+            except Exception:
+                return False
+
+        @staticmethod
+        def _config_can_save(cfg):
+            return cfg is not None and any(
+                callable(getattr(cfg, name, None)) for name in ("save_config", "save")
+            )
+
+        @staticmethod
+        async def _read_json_payload(payload):
+            """兼容 AstrBot 通过请求对象或回调参数传入 JSON。"""
+            body = None
+            if _web_request is not None:
+                try:
+                    json_fn = getattr(_web_request, "json", None)
+                    if callable(json_fn):
+                        result = json_fn(default={})
+                        if inspect.isawaitable(result):
+                            result = await result
+                        if isinstance(result, dict) and result:
+                            body = result
+                except Exception:
+                    pass
+                if body is None:
+                    try:
+                        get_json = getattr(_web_request, "get_json", None)
+                        if callable(get_json):
+                            result = get_json(silent=True)
+                            if inspect.isawaitable(result):
+                                result = await result
+                            if isinstance(result, dict) and result:
+                                body = result
+                    except Exception:
+                        pass
+            if body is None and isinstance(payload, dict):
+                body = payload
+            if body is None and isinstance(payload, str):
+                try:
+                    parsed = json.loads(payload)
+                    if isinstance(parsed, dict):
+                        body = parsed
+                except Exception:
+                    body = None
+            return body if isinstance(body, dict) else {}
+
+        def _cancel_pending_selftest(self):
+            task = getattr(self, "_selftest_task", None)
+            if task is not None and not task.done():
+                task.cancel()
             self._selftest_task = None
-            cfg = getattr(self, "config", None)
-            raw_max = _cfg_get(cfg, "cache_max", 2048)
-            try:
-                if isinstance(raw_max, bool):
-                    raise ValueError("cache_max 不能是布尔值")
-                cache_max = max(64, min(65536, int(raw_max)))
-            except (TypeError, ValueError, OverflowError):
-                cache_max = 2048
 
-            def as_bool(key, default=False):
-                value = _cfg_get(cfg, key, default)
-                if isinstance(value, str):
-                    return value.strip().lower() not in ("false", "0", "off", "no", "")
-                return bool(value)
+        async def page_get_config(self, payload=None):
+            """读取插件配置、默认值与对应 schema，供 WebUI 设置页渲染。"""
+            try:
+                if not self._dashboard_authenticated():
+                    return json_response({"ok": False, "error": "需要登录 AstrBot WebUI 后访问"})
+                cfg = getattr(self, "config", None)
+                return json_response({
+                    "ok": True,
+                    "config": _read_config_values(cfg),
+                    "defaults": dict(_CONFIG_DEFAULTS),
+                    "schema": _load_conf_schema(),
+                    "can_save": self._config_can_save(cfg),
+                    "version": _VERSION,
+                })
+            except Exception as exc:
+                return json_response({"ok": False, "error": str(exc)})
 
-            enabled = as_bool("enabled", True)
-            experimental_enabled = as_bool("experimental_enabled", False)
-            measure_enabled = as_bool("measure_enabled", False) and not experimental_enabled
+        async def page_set_config(self, payload=None):
+            """保存插件配置并立即应用到运行中的缓存状态；不改写宿主配置。"""
             try:
-                measure_sample = max(1, min(100000, int(_cfg_get(cfg, "measure_sample", 1000))))
-            except (TypeError, ValueError, OverflowError):
-                measure_sample = 1000
-            try:
-                native_sample_rate = max(1, min(100000, int(_cfg_get(cfg, "native_sample_rate", 1))))
-            except (TypeError, ValueError, OverflowError):
-                native_sample_rate = 1
-            try:
-                self_test_delay = max(0, min(300, int(_cfg_get(cfg, "self_test_delay", 3))))
-            except (TypeError, ValueError, OverflowError):
-                self_test_delay = 3
+                if not self._dashboard_authenticated():
+                    return json_response({"ok": False, "error": "需要登录 AstrBot WebUI 后访问"})
+                cfg = getattr(self, "config", None)
+                if cfg is None:
+                    return json_response({"ok": False, "error": "当前插件没有可写入的配置对象"})
+                body = await self._read_json_payload(payload)
+                if not body:
+                    return json_response({"ok": False, "error": "请求内容必须是非空 JSON 对象"})
+                patch, error = _validate_config_patch(body)
+                if error:
+                    return json_response({"ok": False, "error": error})
+                if not patch:
+                    return json_response({"ok": False, "error": "没有可保存的配置项"})
+
+                current = _read_config_values(cfg)
+                final = dict(current)
+                final.update(patch)
+                if final.get("experimental_enabled") and final.get("measure_enabled"):
+                    measure_requested = patch.get("measure_enabled") is True
+                    experimental_requested = patch.get("experimental_enabled") is True
+                    if measure_requested and not experimental_requested:
+                        patch["experimental_enabled"] = False
+                    elif experimental_requested and not measure_requested:
+                        patch["measure_enabled"] = False
+                    else:
+                        return json_response({
+                            "ok": False,
+                            "error": "「启用性能测量诊断」与「实验性功能总开关」不能同时开启",
+                        })
+
+                old_values = {key: _cfg_raw_get(cfg, key) for key in patch}
+                try:
+                    for key, value in patch.items():
+                        _cfg_set(cfg, key, value)
+                    persisted = await _persist_config(cfg)
+                except Exception as exc:
+                    for key, old in old_values.items():
+                        try:
+                            if old is _MISSING:
+                                try:
+                                    cfg.pop(key, None)
+                                except Exception:
+                                    pass
+                            else:
+                                _cfg_set(cfg, key, old)
+                        except Exception:
+                            pass
+                    return json_response({"ok": False, "error": f"保存配置失败：{exc}"})
+                if not persisted:
+                    for key, old in old_values.items():
+                        try:
+                            if old is _MISSING:
+                                try:
+                                    cfg.pop(key, None)
+                                except Exception:
+                                    pass
+                            else:
+                                _cfg_set(cfg, key, old)
+                        except Exception:
+                            pass
+                    return json_response({
+                        "ok": False,
+                        "error": "当前配置对象不支持持久化保存，请使用 AstrBot 原生插件配置页保存",
+                    })
+
+                self._cancel_pending_selftest()
+                saved_values = _read_config_values(cfg)
+                warning = None
+                try:
+                    self._apply_runtime_values(_effective_config(saved_values), schedule_selftest=False)
+                except Exception as apply_exc:
+                    warning = f"配置已保存，但应用到运行时失败：{apply_exc}"
+                    logger.error("[schema-cache] 应用 WebUI 保存的配置失败: %s", apply_exc)
+                result = {
+                    "ok": True,
+                    "persisted": True,
+                    "config": saved_values,
+                    "effective": _effective_config(saved_values),
+                    "applied": bool(_state.get("applied")),
+                    "enabled": bool(_state.get("enabled")),
+                    "version": _VERSION,
+                }
+                if warning:
+                    result["warning"] = warning
+                return json_response(result)
+            except Exception as exc:
+                return json_response({"ok": False, "error": str(exc)})
+
+        def _apply_runtime_values(self, values, schedule_selftest=False):
+            """把规范化后的配置应用到共享缓存状态与 jsonschema 校验入口。"""
+            enabled = values["enabled"]
+            cache_max = values["cache_max"]
+            experimental_enabled = values["experimental_enabled"]
+            measure_enabled = values["measure_enabled"]
+            measure_sample = values["measure_sample"]
+            native_sample_rate = values["native_sample_rate"]
+            self_test_delay = values["self_test_delay"]
             exp_values = {
-                "experimental_single_flight": as_bool("experimental_single_flight", True),
-                "experimental_performance_sampling": as_bool("experimental_performance_sampling", False),
-                "experimental_adaptive_cache": as_bool("experimental_adaptive_cache", False),
-                "experimental_hot_schema_protection": as_bool("experimental_hot_schema_protection", True),
-                "experimental_debug_logging": as_bool("experimental_debug_logging", False),
+                "experimental_single_flight": values["experimental_single_flight"],
+                "experimental_performance_sampling": values["experimental_performance_sampling"],
+                "experimental_adaptive_cache": values["experimental_adaptive_cache"],
+                "experimental_hot_schema_protection": values["experimental_hot_schema_protection"],
+                "experimental_debug_logging": values["experimental_debug_logging"],
             }
             with _state["lock"]:
                 adaptive_was_enabled = bool(_state.get("experimental_enabled") and _state.get("experimental_adaptive_cache"))
@@ -1284,7 +1628,8 @@ if _API_OK:
                 while cache is not None and len(cache) > limit:
                     _evict_one_unlocked(cache)
                 logger.info(
-                    "[schema-cache] 读取配置：enabled=%s，cache_max=%d，实验总开关=%s，实验功能=%s，诊断=%s(1/%d)",
+                    "[schema-cache] %s配置：enabled=%s，cache_max=%d，实验总开关=%s，实验功能=%s，诊断=%s(1/%d)",
+                    "读取" if schedule_selftest else "应用",
                     enabled, cache_max, experimental_enabled,
                     [key for key, value in exp_values.items() if (key in ("experimental_single_flight","experimental_hot_schema_protection") and value) or (experimental_enabled and value)],
                     measure_enabled, measure_sample,
@@ -1295,16 +1640,26 @@ if _API_OK:
                     if orphan_state is not None:
                         orphan_state["enabled"] = False
                     logger.info("[schema-cache] 已在配置中关闭缓存，校验入口保持原生")
-                    return
+                    return False
                 applied = _apply_patch()
 
-            if applied and self_test_delay > 0:
+            if applied and schedule_selftest and self_test_delay > 0:
                 async def _delayed_self_test():
                     await asyncio.sleep(self_test_delay)
                     _self_test()
                 self._selftest_task = asyncio.create_task(_delayed_self_test())
-            elif applied:
+            elif applied and schedule_selftest:
                 logger.info("[schema-cache] 已按配置禁用启动自检")
+            return applied
+
+        async def initialize(self):
+            # 重复初始化（如插件重载）时先取消上一轮尚未执行的自检，避免重复调度。
+            self._cancel_pending_selftest()
+            cfg = getattr(self, "config", None)
+            self._apply_runtime_values(
+                _effective_config(_read_config_values(cfg)),
+                schedule_selftest=True,
+            )
 
         async def terminate(self):
             # 卸载时取消尚未执行的自检，避免停 plugin 后仍跑一次自检
