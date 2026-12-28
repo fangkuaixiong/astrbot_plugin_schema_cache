@@ -1,9 +1,14 @@
 # -*- coding: utf-8 -*-
-"""ToolSchema 参数校验缓存（可开关）v1.2.0
+"""ToolSchema 参数校验缓存（可开关）v1.2.2
 
 在 jsonschema.validate() 入口做代理，仅缓存已经通过官方 META_SCHEMA
 校验的 JSON 原生参数对象。非 JSON 原生类型不参与缓存，避免不同 Python
 类型被 JSON 序列化成相同内容后发生错误命中。
+
+v1.2.2：
+- 统计页面按插件 Logo 配色与风格重新设计；统计回调兼容带参调用并统一在锁内取快照。
+- 修复未显式配置并发去重或高频保护时默认值回落为关闭的问题，与配置默认值保持一致（默认开启）。
+- 重新开启性能测量诊断时重置上一轮诊断计数，避免跨轮累计造成误读。
 
 v1.2.0：
 - 并发去重与高频保护转为默认开启的正常功能，不再依赖实验总开关；各自开关仍可独立关闭。
@@ -58,7 +63,7 @@ except Exception:  # pragma: no cover
     _WEB_OK = False
 
 _PLUGIN_NAME = "astrbot_plugin_schema_cache"
-_VERSION = "1.2.1"
+_VERSION = "1.2.2"
 _MARK = "_schema_cache_wrapper"
 _SINGLE_FLIGHT_WAIT_TIMEOUT = 5.0
 _SINGLE_FLIGHT_PENDING_MAX = 1024
@@ -1094,7 +1099,7 @@ if _API_OK:
                 except Exception as exc:
                     logger.warning("[schema-cache] 注册统计页面接口失败: %s", exc)
 
-        async def page_stats(self):
+        async def page_stats(self, payload=None):
             """返回缓存实时统计；锁内仅复制快照，JSON 在锁外构造。"""
             with _state["lock"]:
                 hits = int(_state["hits"])
@@ -1106,6 +1111,7 @@ if _API_OK:
                 cache_max = int(_state["cache_max"])
                 saved = float(_state["saved"])
                 native = tuple(_state["native"])
+                native_sample_rate = int(_state.get("native_sample_rate", 1))
                 sampling_on = bool(_state.get("experimental_enabled") and _state.get("experimental_performance_sampling"))
                 sample_hits = tuple(_state["sample_hits"]) if sampling_on else ()
                 sample_misses = tuple(_state["sample_misses"]) if sampling_on else ()
@@ -1117,6 +1123,8 @@ if _API_OK:
                 single_flight_timeouts = int(_state.get("single_flight_timeouts", 0))
                 single_flight_bypassed = int(_state.get("single_flight_bypassed", 0))
                 measure_on = bool(_state.get("measure_enabled"))
+                measure_sample = int(_state.get("measure_sample", 1000))
+                measure_prefix_limit = int(_state.get("measure_prefix_max", 512))
                 key_m = dict(_state.get("measure_key", {})) if measure_on else {}
                 lock_m = dict(_state.get("measure_lock", {})) if measure_on else {}
                 evicted_m = int(_state.get("measure_evicted", 0)) if measure_on else 0
@@ -1139,7 +1147,7 @@ if _API_OK:
                 "effective_cache_max": adaptive_limit if adaptive_on else cache_max,
                 "avg_native_ms": round((sum(native) / len(native) * 1000), 2) if native else 0,
                 "native_samples": len(native),
-                "native_sample_rate": int(_state.get("native_sample_rate", 1)),
+                "native_sample_rate": native_sample_rate,
                 "saved_seconds": round(saved, 1),
                 "experimental_enabled": experimental_on,
                 "single_flight": {
@@ -1158,7 +1166,7 @@ if _API_OK:
                 "version": _VERSION,
                 "measure": {
                     "enabled": measure_on,
-                    "sample_every": int(_state.get("measure_sample", 1000)),
+                    "sample_every": measure_sample,
                     "key": {
                         "count": key_m.get("count", 0),
                         "avg_us": round(key_m.get("sum", 0.0) / key_m["count"] * 1e6, 2) if key_m.get("count") else 0,
@@ -1175,7 +1183,7 @@ if _API_OK:
                     "once_schema_evicted": once_m,
                     "once_schema_scope": "测量开启后新写入缓存且全程跟踪的条目；未跟踪的历史缓存项不计入",
                     "prefix_sampled_hits": True,
-                    "prefix_limit": int(_state.get("measure_prefix_max", 512)),
+                    "prefix_limit": measure_prefix_limit,
                     "tracked_schema_count": len(_state.get("measure_tracked_hits", {})) if measure_on else 0,
                     "hot_buckets": hot_buckets_n,
                     "hot_heap": hot_heap_n,
@@ -1184,6 +1192,11 @@ if _API_OK:
             })
 
         async def initialize(self):
+            # 重复初始化（如插件重载）时先取消上一轮尚未执行的自检，避免重复调度。
+            old_task = getattr(self, "_selftest_task", None)
+            if old_task is not None and not old_task.done():
+                old_task.cancel()
+            self._selftest_task = None
             cfg = getattr(self, "config", None)
             raw_max = _cfg_get(cfg, "cache_max", 2048)
             try:
@@ -1215,10 +1228,10 @@ if _API_OK:
             except (TypeError, ValueError, OverflowError):
                 self_test_delay = 3
             exp_values = {
-                "experimental_single_flight": as_bool("experimental_single_flight", False),
+                "experimental_single_flight": as_bool("experimental_single_flight", True),
                 "experimental_performance_sampling": as_bool("experimental_performance_sampling", False),
                 "experimental_adaptive_cache": as_bool("experimental_adaptive_cache", False),
-                "experimental_hot_schema_protection": as_bool("experimental_hot_schema_protection", False),
+                "experimental_hot_schema_protection": as_bool("experimental_hot_schema_protection", True),
                 "experimental_debug_logging": as_bool("experimental_debug_logging", False),
             }
             with _state["lock"]:
@@ -1236,8 +1249,16 @@ if _API_OK:
                 if not measure_enabled:
                     _state["measure_tracked_hits"].clear()
                 elif not was_measure_enabled:
-                    # 开始新一轮精确跟踪；已有缓存条目不冒充完整跟踪样本。
+                    # 开始新一轮精确跟踪；重置上一轮诊断计数，已有缓存条目不冒充完整跟踪样本。
                     _state["measure_tracked_hits"].clear()
+                    _state["measure_seq"] = 0
+                    _state["measure_key"] = {"count": 0, "sum": 0.0, "max": 0.0}
+                    _state["measure_lock"] = {"wait_count": 0, "wait_sum": 0.0, "wait_max": 0.0,
+                                              "hold_count": 0, "hold_sum": 0.0, "hold_max": 0.0}
+                    _state["measure_evicted"] = 0
+                    _state["measure_fallback"] = 0
+                    _state["measure_once"] = 0
+                    _state["measure_hits_by_prefix"] = OrderedDict()
                 for key, value in exp_values.items():
                     if key in ("experimental_single_flight", "experimental_hot_schema_protection"):
                         _state[key] = bool(value)  # 稳定功能：不受实验总开关约束

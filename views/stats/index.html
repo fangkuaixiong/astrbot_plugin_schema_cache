@@ -2,77 +2,716 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Schema 缓存统计</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#f4f9ff" />
+  <link rel="icon" type="image/png" href="./logo.png" />
+  <title>ToolSchema 校验缓存 · 缓存统计</title>
   <style>
-    :root { color-scheme: light dark; }
-    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 24px;
-           background: var(--dsh-bg, #f5f5f5); color: var(--dsh-fg, #222); }
-    h1 { font-size: 20px; margin: 0 0 4px; }
-    .sub { opacity: .7; font-size: 13px; margin-bottom: 20px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px; }
-    .card { border-radius: 12px; padding: 18px; background: var(--dsh-card, #fff);
-            box-shadow: 0 1px 4px rgba(0,0,0,.08); }
-    .card.wide { grid-column: span 2; }
-    .label { font-size: 12px; opacity: .7; }
-    .value { font-size: 28px; font-weight: 600; margin-top: 6px; }
-    .value small { font-size: 13px; font-weight: 400; opacity: .65; margin-left: 4px; }
-    .bar { height: 8px; border-radius: 4px; background: rgba(128,128,128,.2); margin-top: 14px; overflow: hidden; }
-    .bar > i { display: block; height: 100%; background: #2e7d32; width: 0; transition: width .4s; }
-    .status { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px;
-              background: #e8f5e9; color: #2e7d32; }
-    .status.off { background: #ffebee; color: #c62828; }
-    button { margin-top: 20px; padding: 9px 18px; border: 0; border-radius: 8px; cursor: pointer;
-             background: #1a73e8; color: #fff; font-size: 14px; }
-    .foot { margin-top: 16px; font-size: 12px; opacity: .6; line-height: 1.7; }
-    .measure { margin-top: 18px; }
-    .measure h2 { font-size: 16px; margin: 0 0 10px; }
-    .measure-note { font-size: 12px; opacity: .65; margin: 8px 0 12px; line-height: 1.6; }
-    .measure-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
-    .measure-card { border-radius: 10px; padding: 14px; background: var(--dsh-card, #fff); }
-    .measure-card .label { font-size: 12px; opacity: .7; }
-    .measure-card .value { font-size: 20px; font-weight: 600; margin-top: 5px; }
-    .prefix-list { margin: 6px 0 0; padding-left: 20px; font: 12px/1.8 ui-monospace, monospace; }
+    :root {
+      color-scheme: light;
+      --paper: #f4f9ff;
+      --surface: rgba(255, 255, 255, .90);
+      --ink: #233a61;
+      --muted: #6f85a7;
+      --line: rgba(145, 185, 231, .42);
+      --line-strong: rgba(114, 163, 224, .50);
+      --blue: #4f93ea;
+      --blue-deep: #2f70c7;
+      --blue-soft: #e4f2ff;
+      --violet: #8589ef;
+      --violet-soft: #ececff;
+      --off: #ad587b;
+      --off-soft: #fff0f5;
+      --shadow: 0 18px 46px rgba(68, 116, 177, .11);
+      --radius: 20px;
+      --font: "SF Pro Display", Inter, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    html {
+      min-height: 100%;
+      background: #f3f9ff;
+      background-image:
+        radial-gradient(circle at 6% -8%, #d4e9ff 0, transparent 30rem),
+        radial-gradient(circle at 97% 0%, #e3e6ff 0, transparent 27rem),
+        radial-gradient(circle at 50% 112%, #e2f4ff 0, transparent 34rem),
+        linear-gradient(180deg, #fbfdff 0%, #f2f8ff 55%, #f2f5ff 100%);
+      background-attachment: fixed;
+    }
+
+    body {
+      margin: 0;
+      color: var(--ink);
+      font-family: var(--font);
+      font-size: 14px;
+      line-height: 1.55;
+      background: transparent;
+    }
+
+    body:before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      z-index: -1;
+      pointer-events: none;
+      opacity: .45;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220' viewBox='0 0 220 220'%3E%3Cg fill='none' stroke='%238ab9ed' stroke-width='1.5' opacity='.55'%3E%3Cpath d='M34 34l2.4 7.1 7.1 2.4-7.1 2.4L34 53l-2.4-7.1L24.5 43.5l7.1-2.4z'/%3E%3Cpath d='M168 138l1.8 5.4 5.4 1.8-5.4 1.8-1.8 5.4-1.8-5.4-5.4-1.8 5.4-1.8z'/%3E%3C/g%3E%3Cg fill='%23a5b7f2' opacity='.6'%3E%3Ccircle cx='184' cy='42' r='2'/%3E%3Ccircle cx='94' cy='184' r='1.6'/%3E%3Ccircle cx='112' cy='90' r='1.5'/%3E%3C/g%3E%3Cg fill='%2396c9f6' opacity='.55'%3E%3Ccircle cx='42' cy='160' r='1.8'/%3E%3Ccircle cx='198' cy='102' r='1.5'/%3E%3C/g%3E%3C/svg%3E");
+      background-size: 220px 220px;
+    }
+
+    ::selection { background: #cfe7ff; color: #17345f; }
+    button { font: inherit; cursor: pointer; }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(248, 252, 255, .82);
+      -webkit-backdrop-filter: blur(18px) saturate(130%);
+      backdrop-filter: blur(18px) saturate(130%);
+      border-bottom: 1px solid rgba(155, 193, 233, .26);
+    }
+
+    .topbar-inner {
+      max-width: 1220px;
+      height: 72px;
+      margin: 0 auto;
+      padding: 0 34px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
+    .brand-mark {
+      flex: none;
+      width: 42px;
+      height: 42px;
+      border-radius: 14px;
+      padding: 2px;
+      background: #fff;
+      border: 1px solid #c7dff7;
+      box-shadow: 0 6px 16px rgba(93, 147, 215, .20);
+      overflow: hidden;
+    }
+    .brand-mark img {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      border-radius: 11px;
+    }
+
+    .crumbs {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      white-space: nowrap;
+      font-size: 15px;
+      font-weight: 800;
+      color: var(--ink);
+      letter-spacing: -.01em;
+    }
+    .crumbs b { font-weight: 800; }
+    .crumbs .sep { color: #a7bcda; font-weight: 500; }
+    .crumbs strong { font-size: 13px; font-weight: 700; color: #5f7ea8; }
+
+    .refresh-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      height: 38px;
+      padding: 0 15px;
+      border-radius: 12px;
+      border: 1px solid var(--line-strong);
+      background: rgba(255, 255, 255, .86);
+      color: #4373b0;
+      font-size: 12px;
+      font-weight: 750;
+      box-shadow: 0 5px 14px rgba(94, 146, 211, .10);
+      transition: transform .16s ease, background .16s ease, border-color .16s ease;
+    }
+    .refresh-btn:hover { background: #fff; border-color: #8db8eb; color: #2d67ae; }
+    .refresh-btn:active { transform: translateY(1px); }
+    .refresh-btn:disabled { opacity: .6; cursor: wait; }
+    .refresh-btn:focus-visible { outline: 2px solid #7eb5f4; outline-offset: 2px; }
+    .refresh-btn svg {
+      width: 16px;
+      height: 16px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.9;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .refresh-btn.is-loading svg { animation: spin .8s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .stage {
+      position: relative;
+      z-index: 1;
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 0 34px 46px;
+    }
+
+    .hero {
+      position: relative;
+      padding: 34px 0 22px;
+    }
+    .hero-copy { min-width: 0; }
+    .kicker {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      color: #4d8cd6;
+      font-size: 10px;
+      font-weight: 900;
+      letter-spacing: .18em;
+      text-transform: uppercase;
+    }
+    .kicker:before {
+      content: "";
+      width: 22px;
+      height: 2px;
+      border-radius: 2px;
+      background: #6fa9e8;
+    }
+    .hero h1 {
+      margin: 10px 0 9px;
+      font-size: clamp(30px, 3.4vw, 44px);
+      line-height: 1.08;
+      letter-spacing: -.055em;
+      font-weight: 850;
+      background: linear-gradient(97deg, #1e365e 0%, #3c6dae 52%, #7b7fe5 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+    .hero p {
+      margin: 0;
+      max-width: 640px;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.75;
+    }
+    .hero-meta {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 16px;
+    }
+    .status {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 750;
+      line-height: 1.2;
+      background: #e5f4ff;
+      color: #276aa9;
+      border: 1px solid rgba(111, 174, 236, .38);
+      white-space: nowrap;
+    }
+    .status:before {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      box-shadow: 0 0 0 3px rgba(79, 147, 234, .14);
+    }
+    .status.off {
+      background: var(--off-soft);
+      color: var(--off);
+      border-color: rgba(220, 148, 177, .42);
+    }
+    .status.off:before { box-shadow: 0 0 0 3px rgba(196, 111, 145, .14); }
+    .hero-note { font-size: 11px; color: #8a9fbe; letter-spacing: .02em; }
+    .hero:after {
+      content: "✦";
+      position: absolute;
+      right: 16px;
+      top: 20px;
+      font-size: 96px;
+      line-height: 1;
+      color: rgba(126, 174, 233, .13);
+      pointer-events: none;
+    }
+
+    .primary-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.18fr) minmax(0, .82fr);
+      gap: 14px;
+    }
+
+    .card {
+      position: relative;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: linear-gradient(165deg, rgba(255, 255, 255, .97), rgba(247, 251, 255, .92));
+      box-shadow: var(--shadow), inset 0 1px 0 rgba(255, 255, 255, .9);
+      overflow: hidden;
+    }
+
+    .label { font-size: 12px; color: var(--muted); font-weight: 600; }
+    .value {
+      margin-top: 7px;
+      font-size: 25px;
+      font-weight: 800;
+      line-height: 1.25;
+      letter-spacing: -.025em;
+      color: var(--ink);
+    }
+
+    .saved-card {
+      padding: 25px 28px 24px;
+      background:
+        radial-gradient(circle at 92% 18%, rgba(173, 214, 255, .62), transparent 11rem),
+        linear-gradient(125deg, #ffffff 0%, #eef7ff 55%, #ecf0ff 100%);
+      border-color: rgba(139, 181, 233, .52);
+    }
+    .saved-card:after {
+      content: "✦";
+      position: absolute;
+      right: 22px;
+      bottom: -24px;
+      font-size: 132px;
+      line-height: 1;
+      color: rgba(84, 142, 223, .11);
+      pointer-events: none;
+    }
+    .card-eyebrow {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 13px;
+      color: #4f8ed6;
+      font-size: 10px;
+      font-weight: 900;
+      letter-spacing: .17em;
+    }
+    .card-eyebrow i {
+      display: block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #77b6f4;
+      box-shadow: 0 0 0 4px rgba(119, 182, 244, .18);
+    }
+    .saved-card .label { color: #5579a4; }
+    .saved-value {
+      position: relative;
+      z-index: 1;
+      margin-top: 6px;
+      font-size: 46px;
+      font-weight: 850;
+      line-height: 1.12;
+      letter-spacing: -.045em;
+      color: #1e3b66;
+    }
+    .saved-hint {
+      position: relative;
+      z-index: 1;
+      margin-top: 10px;
+      font-size: 11px;
+      color: #7d95b5;
+    }
+
+    .rate-card {
+      display: flex;
+      flex-direction: column;
+      padding: 25px 25px 22px;
+    }
+    .rate-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .rate-caption {
+      margin-top: 4px;
+      font-size: 9px;
+      font-weight: 900;
+      letter-spacing: .18em;
+      color: #91a8c7;
+    }
+    .rate-value {
+      font-size: 34px;
+      font-weight: 850;
+      line-height: 1;
+      letter-spacing: -.04em;
+      color: #2f6eb6;
+    }
+    .bar {
+      height: 10px;
+      margin-top: 18px;
+      border-radius: 999px;
+      background: rgba(136, 180, 230, .20);
+      overflow: hidden;
+      box-shadow: inset 0 1px 2px rgba(74, 121, 182, .08);
+    }
+    .bar > i {
+      display: block;
+      width: 0;
+      height: 100%;
+      border-radius: inherit;
+      background: linear-gradient(90deg, #7dc8ff 0%, #5b9cf0 54%, #898bf0 100%);
+      transition: width .45s cubic-bezier(.2, .7, .2, 1);
+    }
+    .rate-legend {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-top: 18px;
+      padding-top: 14px;
+      border-top: 1px dashed rgba(151, 188, 228, .46);
+    }
+    .rate-legend > div {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 2px;
+      min-width: 0;
+    }
+    .legend-dot { display: inline-block; width: 7px; height: 7px; margin-bottom: 2px; border-radius: 50%; }
+    .legend-dot.hit { background: #5b9cf0; }
+    .legend-dot.miss { background: #b6c6de; }
+    .rate-legend b {
+      font-size: 20px;
+      font-weight: 800;
+      line-height: 1.2;
+      letter-spacing: -.02em;
+      color: var(--ink);
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+      margin-top: 14px;
+    }
+    .stat { padding: 18px 18px 17px; }
+    .stat-top { display: flex; align-items: center; gap: 9px; min-height: 30px; }
+    .stat-icon {
+      flex: none;
+      display: grid;
+      place-items: center;
+      width: 30px;
+      height: 30px;
+      border-radius: 10px;
+      color: #4c86ce;
+      background: linear-gradient(145deg, #e7f4ff, #eef0ff);
+      border: 1px solid rgba(141, 184, 233, .36);
+    }
+    .stat-icon svg {
+      width: 16px;
+      height: 16px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.8;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .stat .label { font-size: 11px; line-height: 1.35; }
+    .stat .value { margin-top: 10px; font-size: 21px; white-space: nowrap; }
+
+    .measure {
+      margin-top: 16px;
+      padding: 25px 26px 23px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: linear-gradient(165deg, rgba(255, 255, 255, .94), rgba(246, 251, 255, .90));
+      box-shadow: var(--shadow), inset 0 1px 0 #fff;
+    }
+    .section-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+    }
+    .section-head h2 {
+      margin: 8px 0 0;
+      font-size: 23px;
+      font-weight: 850;
+      letter-spacing: -.04em;
+      color: var(--ink);
+    }
+    .section-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 6px 11px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      color: #587ca9;
+      background: #eaf5ff;
+      border: 1px solid rgba(134, 181, 233, .38);
+    }
+    .measure-note {
+      margin: 8px 0 14px;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.7;
+    }
+    .measure-note.small { margin: 14px 0 0; font-size: 11px; color: #8a9fbe; }
+    .measure-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 11px;
+    }
+    .measure-card {
+      border-radius: 14px;
+      padding: 14px 15px;
+      background: linear-gradient(155deg, #f9fcff, #eef6ff);
+      border: 1px solid rgba(155, 194, 235, .34);
+    }
+    .measure-card .label { font-size: 11px; line-height: 1.45; }
+    .measure-card .value { margin-top: 6px; font-size: 19px; letter-spacing: -.02em; }
+    .prefix-card {
+      margin-top: 13px;
+      border-radius: 14px;
+      padding: 16px 17px;
+      background: linear-gradient(155deg, #f9fcff, #f1f7ff);
+      border: 1px solid rgba(155, 194, 235, .34);
+    }
+    .prefix-list {
+      list-style: none;
+      margin: 11px 0 0;
+      padding: 0;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 7px 12px;
+      counter-reset: rank;
+    }
+    .prefix-list li {
+      counter-increment: rank;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      padding: 7px 10px;
+      border-radius: 9px;
+      background: rgba(255, 255, 255, .74);
+      border: 1px solid rgba(170, 202, 236, .32);
+      font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: #496890;
+      overflow-wrap: anywhere;
+    }
+    .prefix-list li:before {
+      content: counter(rank);
+      flex: none;
+      display: grid;
+      place-items: center;
+      width: 18px;
+      height: 18px;
+      border-radius: 6px;
+      background: #e3f0ff;
+      color: #5d88bc;
+      font: 700 10px/1 var(--font);
+    }
+
+    .foot {
+      margin-top: 20px;
+      padding-top: 16px;
+      border-top: 1px dashed rgba(151, 188, 228, .48);
+      font-size: 11px;
+      color: #8398b8;
+      line-height: 1.8;
+      text-align: center;
+    }
+
+    @media (max-width: 760px) {
+      .topbar-inner { height: 68px; padding: 0 14px; gap: 10px; }
+      .brand { gap: 9px; }
+      .brand-mark { width: 40px; height: 40px; border-radius: 13px; padding: 1px; }
+      .brand-mark img { border-radius: 11px; }
+      .crumbs { gap: 7px; font-size: 14px; }
+      .crumbs strong { font-size: 12px; }
+      .refresh-btn { flex: 0 0 38px; width: 38px; height: 38px; padding: 0; }
+      .refresh-btn span { display: none; }
+
+      .stage { padding: 0 14px 30px; }
+      .hero { display: block; padding: 25px 0 17px; }
+      .hero:after { right: 4px; top: 8px; font-size: 74px; }
+      .hero h1 { margin: 9px 0 8px; font-size: 34px; }
+      .hero p { font-size: 12.5px; line-height: 1.75; }
+      .hero-meta { margin-top: 13px; gap: 8px; }
+      .hero-note { display: none; }
+
+      .primary-grid { grid-template-columns: 1fr; gap: 11px; }
+      .card { border-radius: 18px; }
+      .saved-card { padding: 21px 20px 20px; }
+      .saved-value { font-size: 40px; }
+      .rate-card { padding: 20px 20px 18px; }
+      .rate-value { font-size: 30px; }
+
+      .stats-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px;
+        margin-top: 11px;
+      }
+      .stats-grid .stat:last-child:nth-child(odd) { grid-column: 1 / -1; }
+      .stat { min-height: 108px; padding: 15px 14px 14px; }
+      .stat-top { align-items: flex-start; gap: 7px; }
+      .stat-icon { width: 27px; height: 27px; border-radius: 9px; }
+      .stat .label { font-size: 10.5px; }
+      .stat .value { margin-top: 9px; font-size: 18px; white-space: normal; word-break: break-word; }
+
+      .measure { margin-top: 13px; padding: 19px 15px 17px; border-radius: 18px; }
+      .section-head { align-items: flex-start; gap: 9px; }
+      .section-head h2 { font-size: 21px; }
+      .measure-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+      .measure-card { padding: 12px 11px; border-radius: 12px; }
+      .measure-card .value { font-size: 16px; }
+      .prefix-card { padding: 14px 12px; }
+      .prefix-list { grid-template-columns: 1fr; gap: 6px; }
+      .foot { margin-top: 16px; padding-top: 14px; font-size: 10.5px; text-align: left; }
+    }
+
+    @media (max-width: 360px) {
+      .crumbs b { font-size: 13px; }
+      .crumbs strong { font-size: 11px; }
+      .stats-grid { grid-template-columns: 1fr; }
+      .stats-grid .stat:last-child:nth-child(odd) { grid-column: auto; }
+      .measure-grid { grid-template-columns: 1fr; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *:before, *:after {
+        animation-duration: .01ms !important;
+        transition-duration: .01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
   </style>
 </head>
 <body>
-  <h1>Schema 缓存统计</h1>
-  <div class="sub">实时查看工具 Schema 校验缓存的运行情况</div>
-  <div><span id="status" class="status">加载中…</span></div>
-
-  <div class="grid">
-    <div class="card wide"><div class="label">预计节省校验耗时</div>
-      <div class="value" id="saved">-</div></div>
-    <div class="card"><div class="label">缓存命中</div><div class="value" id="hits">-</div></div>
-    <div class="card"><div class="label">未命中</div><div class="value" id="misses">-</div></div>
-    <div class="card"><div class="label">命中率</div><div class="value" id="rate">-</div>
-      <div class="bar"><i id="bar"></i></div></div>
-    <div class="card"><div class="label">当前缓存 / 上限</div><div class="value" id="size">-</div></div>
-    <div class="card"><div class="label">原生校验平均耗时</div><div class="value" id="native">-</div></div>
-    <div class="card"><div class="label">校验失败</div><div class="value" id="failed">-</div></div>
-    <div class="card"><div class="label">Single-Flight pending / 上限</div><div class="value" id="pending">-</div></div>
-    <div class="card"><div class="label">Single-Flight 超时 / 满载回退</div><div class="value" id="singleflight">-</div></div>
-  </div>
-
-  <section class="measure" id="measure-panel" hidden>
-    <h2>性能测量诊断</h2>
-    <div class="measure-note" id="measure-note"></div>
-    <div class="measure-grid">
-      <div class="measure-card"><div class="label">采样键计算次数 / 平均耗时</div><div class="value" id="m-key">-</div></div>
-      <div class="measure-card"><div class="label">键计算最大耗时</div><div class="value" id="m-key-max">-</div></div>
-      <div class="measure-card"><div class="label">锁平均等待 / 持有</div><div class="value" id="m-lock">-</div></div>
-      <div class="measure-card"><div class="label">锁最大等待 / 持有</div><div class="value" id="m-lock-max">-</div></div>
-      <div class="measure-card"><div class="label">缓存淘汰 / 原生回退</div><div class="value" id="m-evict-fallback">-</div></div>
-      <div class="measure-card"><div class="label">一次性 Schema 淘汰</div><div class="value" id="m-once">-</div></div>
-      <div class="measure-card"><div class="label">当前跟踪 Schema</div><div class="value" id="m-tracked">-</div></div>
-      <div class="measure-card"><div class="label">高频保护索引：频率桶 / 堆</div><div class="value" id="m-hot">-</div></div>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark"><img src="./logo.png" alt="ToolSchema 校验缓存图标" /></div>
+        <div class="crumbs"><b>ToolSchema 校验缓存</b><span class="sep">/</span><strong>缓存统计</strong></div>
+      </div>
+      <button class="refresh-btn" id="refresh" type="button" title="刷新统计" aria-label="刷新统计">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.6 9a7 7 0 0 1 12-2L20 12M4 12l2.4 5a7 7 0 0 0 12-2"/></svg>
+        <span>刷新</span>
+      </button>
     </div>
-    <div class="measure-note">采样率仅影响耗时和热门前缀统计；淘汰、回退及一次性 Schema 计数为诊断开启期间的实际计数。一次性 Schema 仅统计诊断开启后新进入缓存且被完整跟踪的条目。</div>
-    <div class="measure-card"><div class="label">热门哈希前缀（采样命中 Top 10）</div><ol class="prefix-list" id="m-prefixes"><li>暂无数据</li></ol></div>
-  </section>
+  </header>
 
-  <button id="refresh">刷新</button>
-  <div class="foot" id="foot"></div>
+  <main class="stage">
+    <section class="hero">
+      <div class="hero-copy">
+        <div class="kicker">TOOL SCHEMA CACHE / TELEMETRY</div>
+        <h1>缓存运行一览。</h1>
+        <p>实时查看工具 Schema 校验缓存的运行情况，自动复用已经校验通过的工具参数，让每一次请求都轻一点。</p>
+        <div class="hero-meta">
+          <span id="status" class="status">加载中…</span>
+          <span class="hero-note">数据为运行期实时统计</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="primary-grid" aria-label="核心统计">
+      <article class="card saved-card">
+        <div class="card-eyebrow"><i></i>ESTIMATED SAVED TIME</div>
+        <div class="label">预计节省校验耗时</div>
+        <div class="saved-value" id="saved">-</div>
+        <div class="saved-hint">≈ 按最近原生校验耗时估算</div>
+      </article>
+
+      <article class="card rate-card">
+        <div class="rate-head">
+          <div>
+            <div class="label">缓存命中率</div>
+            <div class="rate-caption">HIT RATE</div>
+          </div>
+          <div class="rate-value" id="rate">-</div>
+        </div>
+        <div class="bar" aria-hidden="true"><i id="bar"></i></div>
+        <div class="rate-legend">
+          <div><span class="legend-dot hit"></span><span class="label">缓存命中</span><b id="hits">-</b></div>
+          <div><span class="legend-dot miss"></span><span class="label">未命中</span><b id="misses">-</b></div>
+        </div>
+      </article>
+    </section>
+
+    <section class="stats-grid" aria-label="运行明细">
+      <article class="card stat">
+        <div class="stat-top">
+          <span class="stat-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="7.5" ry="3"/><path d="M4.5 5v7c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3V5"/><path d="M4.5 12v7c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-7"/></svg></span>
+          <div class="label">当前缓存 / 上限</div>
+        </div>
+        <div class="value" id="size">-</div>
+      </article>
+
+      <article class="card stat">
+        <div class="stat-top">
+          <span class="stat-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M9 2h6M12 2v3"/></svg></span>
+          <div class="label">原生校验平均耗时</div>
+        </div>
+        <div class="value" id="native">-</div>
+      </article>
+
+      <article class="card stat">
+        <div class="stat-top">
+          <span class="stat-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3.5 20h17z"/><path d="M12 9v5M12 17.5h.01"/></svg></span>
+          <div class="label">校验失败</div>
+        </div>
+        <div class="value" id="failed">-</div>
+      </article>
+
+      <article class="card stat">
+        <div class="stat-top">
+          <span class="stat-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/></svg></span>
+          <div class="label">Single-Flight pending / 上限</div>
+        </div>
+        <div class="value" id="pending">-</div>
+      </article>
+
+      <article class="card stat">
+        <div class="stat-top">
+          <span class="stat-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg></span>
+          <div class="label">Single-Flight 超时 / 满载回退</div>
+        </div>
+        <div class="value" id="singleflight">-</div>
+      </article>
+    </section>
+
+    <section class="measure" id="measure-panel" hidden>
+      <div class="section-head">
+        <div>
+          <div class="kicker">PERFORMANCE DIAGNOSTICS</div>
+          <h2>性能测量诊断</h2>
+        </div>
+        <span class="section-pill">采样诊断</span>
+      </div>
+      <div class="measure-note" id="measure-note"></div>
+      <div class="measure-grid">
+        <div class="measure-card"><div class="label">采样键计算次数 / 平均耗时</div><div class="value" id="m-key">-</div></div>
+        <div class="measure-card"><div class="label">键计算最大耗时</div><div class="value" id="m-key-max">-</div></div>
+        <div class="measure-card"><div class="label">锁平均等待 / 持有</div><div class="value" id="m-lock">-</div></div>
+        <div class="measure-card"><div class="label">锁最大等待 / 持有</div><div class="value" id="m-lock-max">-</div></div>
+        <div class="measure-card"><div class="label">缓存淘汰 / 原生回退</div><div class="value" id="m-evict-fallback">-</div></div>
+        <div class="measure-card"><div class="label">一次性 Schema 淘汰</div><div class="value" id="m-once">-</div></div>
+        <div class="measure-card"><div class="label">当前跟踪 Schema</div><div class="value" id="m-tracked">-</div></div>
+        <div class="measure-card"><div class="label">高频保护索引：频率桶 / 堆</div><div class="value" id="m-hot">-</div></div>
+      </div>
+      <div class="measure-note small">采样率仅影响耗时和热门前缀统计；淘汰、回退及一次性 Schema 计数为诊断开启期间的实际计数。一次性 Schema 仅统计诊断开启后新进入缓存且被完整跟踪的条目。</div>
+      <div class="prefix-card">
+        <div class="label">热门哈希前缀（采样命中 Top 10）</div>
+        <ol class="prefix-list" id="m-prefixes"><li>暂无数据</li></ol>
+      </div>
+    </section>
+
+    <div class="foot" id="foot"></div>
+  </main>
 
   <script type="module" src="./app.js"></script>
 </body>
